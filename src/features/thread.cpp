@@ -749,17 +749,11 @@ static void PollThread() {
         HMODULE client = GetModuleHandleA("client.dll");
         if (client)
         {
-            const char* sheenPatterns[] = {
-                "48 89 54 24 ? 55 57 41 54 48 8D 6C 24",
-                "48 89 5C 24 ? 48 89 74 24 ? 57 48 83 EC ? 49",
-                "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 ? 48 81 EC ? ? ? ? 4C 8B EA",
-                nullptr
-            };
-            uint8_t* addr = nullptr;
-            for (int pi = 0; sheenPatterns[pi]; ++pi) {
-                addr = PatternScan(client, sheenPatterns[pi]);
-                if (addr) break;
-            }
+            // CProxyAnimatedWeaponSheen::OnBind (vtable slot 1). No loose fallbacks: one had 156 hits
+            // and hooked a random func.
+            uint8_t* addr = PatternScan(client,
+                "4C 8B DC 49 89 53 10 55 57 41 54 49 8D 6B ? 48 81 EC ? ? ? ? 48 8B 41 08 48 8B FA");
+            if (!addr) DebugLog("sheen: OnBind sig not found");
             if (addr)
             {
                 MH_CreateHook((LPVOID)addr, (LPVOID)h_SheenOnBind, (LPVOID*)&o_SheenOnBind);

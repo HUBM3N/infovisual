@@ -123,14 +123,13 @@ inline bool FlipW2SMirrored(bool mirroring, bool onGameThread, bool inWorldPass)
 //   arrow m_iDrawArrow = MainViewRight().Dot(...) > 0 ? RIGHT : LEFT (mediccallers.cpp:366,
 //         flagstatus.cpp:1191): seta -> setbe.
 //   side  CTFAnnotationsPanelCallout::PerformLayout pins an off-screen callout to the left edge
-//         when flPerpDot <= 0 (annotationspanel.cpp:431): jbe -> ja. Its arrow image follows x.
+//         when flPerpDot <= 0 (annotationspanel.cpp:431): jae -> jb (compares 0 with the dot). Its arrow image follows x.
 //   arrow CTFArrowPanel::GetAngleRotation (flagstatus.cpp:167): the compass arrows around the flag
 //         icons, the intel carrier's capture arrow, Robot Destruction. The angle is negated when
-//         DotProduct(flag, right) < 0; jae -> jbe negates it on the other side instead.
+//         DotProduct(flag, right) < 0; jbe -> jae (compares 0 with the dot) negates it on the other side.
 //   arrow PASS Time's off-screen ball arrow (passtime_ball_offscreen_arrow.cpp:163): its screen
-//         direction's x is -y / aspect, compiled as (-1.0 in xmm12) / aspect * y. xmm11 holds +1.0
-//         in the same function (both loaded at its top, both callee-saved across the aspect call),
-//         so `movaps xmm9, xmm12` -> `movaps xmm9, xmm11` negates x; the angle and edge point follow.
+//         direction's x is -y / aspect, compiled as an xorps with the sign mask on y (xmm8) right
+//         before the aspect call; xorps -> nop drops the negation, the angle and edge point follow.
 struct FlipHudPatch {
     const char*   what;
     const char*   sig;          // unique in client.dll; the patched bytes are wildcards, so it
@@ -143,15 +142,15 @@ struct FlipHudPatch {
 
 inline constexpr FlipHudPatch k_flipHudPatches[] = {
     { "damage arcs + medic callers: side",
-      "48 89 5C 24 08 57 48 83 EC 60 0F 29 74 24 50 49 8B F9 0F 29 7C 24 40 48 8B DA 0F 28 FA E8 ? ? ? ? E8 ? ? ? ? 45 33 C9",
-      0xF3, 11,
-      { 0xF3, 0x0F, 0x59, 0xCF,  0x0F, 0x57, 0xCE,  0xF3, 0x0F, 0x59, 0xDF },     // mulss xmm1,xmm7; xorps xmm1,xmm6; mulss xmm3,xmm7
-      { 0xF3, 0x0F, 0x59, 0xCF,  0x0F, 0x1F, 0x00,  0xF3, 0x0F, 0x59, 0xDF } },   //                 nop dword [rax]
+      "48 8B C4 48 89 58 08 57 48 81 EC 90 00 00 00 0F 29 70 E8 49 8B F9 0F 29 78 D8 48 8B DA 44 0F 29 40 C8 44 0F 29 48 B8 44 0F 29 50 A8 44 0F 28 D2 E8 ? ? ? ? E8 ? ? ? ? 45 33 C9",
+      0x164, 8,
+      { 0x0F, 0x57, 0xD6,  0xF3, 0x41, 0x0F, 0x59, 0xD2 },                       // xorps xmm2,xmm6; mulss xmm2,xmm10
+      { 0x0F, 0x1F, 0x00,  0xF3, 0x41, 0x0F, 0x59, 0xD2 } },                     // nop dword [rax]
     { "flag callouts: side",
-      "48 89 5C 24 08 57 48 83 EC 60 0F 29 74 24 50 49 8B F9 0F 29 7C 24 40 48 8B DA 0F 28 FA E8 ? ? ? ? 45 33 C9",
-      0xEE, 11,
-      { 0xF3, 0x0F, 0x59, 0xCF,  0x0F, 0x57, 0xCE,  0xF3, 0x0F, 0x59, 0xDF },
-      { 0xF3, 0x0F, 0x59, 0xCF,  0x0F, 0x1F, 0x00,  0xF3, 0x0F, 0x59, 0xDF } },
+      "48 8B C4 48 89 58 08 57 48 81 EC 90 00 00 00 0F 29 70 E8 49 8B F9 0F 29 78 D8 48 8B DA 44 0F 29 40 C8 44 0F 29 48 B8 44 0F 29 50 A8 44 0F 28 D2 E8 ? ? ? ? 45 33 C9",
+      0x163, 8,
+      { 0x0F, 0x57, 0xD6,  0xF3, 0x41, 0x0F, 0x59, 0xD2 },
+      { 0x0F, 0x1F, 0x00,  0xF3, 0x41, 0x0F, 0x59, 0xD2 } },
     { "medic callers: arrow",
       "0F 2F C8 40 0F ? C6 FF C6 89 B7 ? ? 00 00",
       0, 9,
@@ -163,20 +162,20 @@ inline constexpr FlipHudPatch k_flipHudPatches[] = {
       { 0x0F, 0x2F, 0xC8,  0x41, 0x0F, 0x97, 0xC6,  0x41, 0xFF, 0xC6 },          // comiss xmm1,xmm0; seta r14b; inc r14d
       { 0x0F, 0x2F, 0xC8,  0x41, 0x0F, 0x96, 0xC6,  0x41, 0xFF, 0xC6 } },        //                   setbe r14b
     { "annotations: off-screen side",
-      "45 0F 2F E0 66 0F 6E C0 0F 5B C0 F3 0F 59 C7 F3 0F 2C F8 ? 27 E8",
-      0x0F, 6,
-      { 0xF3, 0x0F, 0x2C, 0xF8,  0x76, 0x27 },                                   // cvttss2si edi,xmm0; jbe +0x27
-      { 0xF3, 0x0F, 0x2C, 0xF8,  0x77, 0x27 } },                                 //                     ja  +0x27
+      "45 0F 2F EE 0F 57 C0 F3 0F 2A C0 0F 5A C8 F2 41 0F 5E CB F2 41 0F 59 CC F2 0F 2C F9 ? 27 E8",
+      0x18, 6,
+      { 0xF2, 0x0F, 0x2C, 0xF9,  0x73, 0x27 },                                   // cvttsd2si edi,xmm1; jae +0x27
+      { 0xF2, 0x0F, 0x2C, 0xF9,  0x72, 0x27 } },                                 //                     jb  +0x27
     { "flag compass arrows: side",
-      "45 0F 2F C5 44 0F 28 84 24 ? ? ? ? ? 07 0F 57 05",
+      "45 0F 2F F0 44 0F 28 84 24 ? ? ? ? ? 08 F3 0F 59 05 ? ? ? ? F3 0F 59 05",
       0x0D, 2,
-      { 0x73, 0x07 },                                                            // jae +7 (skips the negation)
-      { 0x76, 0x07 } },                                                          // jbe +7
+      { 0x76, 0x08 },                                                            // jbe +8 (skips the mulss by -1.0)
+      { 0x73, 0x08 } },                                                          // jae +8
     { "passtime ball arrow: side",
-      "FF 90 F8 02 00 00 F3 0F 10 25 ? ? ? ? F3 44 0F 58 D7 45 0F 28 ? F3 44 0F 5E C8",
-      0x13, 4,
-      { 0x45, 0x0F, 0x28, 0xCC },                                                // movaps xmm9, xmm12 (-1.0)
-      { 0x45, 0x0F, 0x28, 0xCB } },                                              // movaps xmm9, xmm11 (+1.0)
+      "44 0F ? 05 ? ? ? ? FF 90 F8 02 00 00 F3 44 0F 10 25 ? ? ? ? F3 44 0F 58 CF F3 44 0F 5E C0",
+      0, 4,
+      { 0x44, 0x0F, 0x57, 0x05 },                                                // xorps xmm8, [rip+signmask]
+      { 0x44, 0x0F, 0x1F, 0x05 } },                                              // nop, same operand bytes
 };
 inline constexpr int k_flipHudPatchCount = int(sizeof(k_flipHudPatches) / sizeof(k_flipHudPatches[0]));
 

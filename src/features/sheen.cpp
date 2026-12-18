@@ -302,14 +302,12 @@ void ResolveSheenSigs()
     if (uint8_t* addr = PatternScan(hClient, "48 83 EC ? E8 ? ? ? ? 48 83 C0 ? 48 83 C4 ? C3 CC CC CC"))
         g_fnGetItemSchema = reinterpret_cast<GetItemSchema_t>(addr);
 
-    // CEconItemSchema::GetAttributeDefinitionByIndex; two fallbacks for minor build variation
+    // CEconItemSchema::GetAttributeDefinition(int): bounds check + flat pointer array (build 27429267;
+    // was a tree lookup). Offsets stay in the sig: other lookups share its shape. No loose fallbacks,
+    // they hit unrelated funcs.
     {
         uint8_t* addr = PatternScan(hClient,
-            "89 54 24 ? 53 48 83 EC ? 48 8B D9 48 8D 54 24 ? 48 81 C1 ? ? ? ? E8 ? ? ? ? 8B D0 3B 83 ? ? ? ? 73 ? 8B 83 ? ? ? ? 83 F8 ? 74 ? 3B D0 7F ? 48 81 C3 ? ? ? ? 44 8B C2 83 FA ? 74 ? 48 8B 03 8B CA");
-        if (!addr)
-            addr = PatternScan(hClient, "48 89 5C 24 ? 57 48 83 EC ? 8B FA 48 8B D9 E8 ? ? ? ? 48 85 C0");
-        if (!addr)
-            addr = PatternScan(hClient, "48 8B C4 48 89 58 ? 48 89 70 ? 57 48 83 EC ? 41 8B F0 48 8B D9");
+            "85 D2 78 ? 3B 91 18 03 00 00 7D ? 48 8B 81 08 03 00 00 8B D2 48 8B 04 D0 C3");
         if (addr)
             g_fnGetAttributeDefinition = reinterpret_cast<GetAttributeDefinition_t>(addr);
         else
@@ -319,9 +317,6 @@ void ResolveSheenSigs()
     // CAttributeList::SetRuntimeAttributeValue
     {
         uint8_t* addr = PatternScan(hClient, "48 89 5C 24 10 55 56 57 48 8B EC 48 83 EC 50 44");
-        if (!addr)
-            addr = PatternScan(hClient,
-                "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 ? ? ? ? 48 81 EC ? ? ? ? 48 8B 05");
         if (addr) g_fnSetRuntimeAttributeValue = reinterpret_cast<SetRuntimeAttributeValue_t>(addr);
     }
 

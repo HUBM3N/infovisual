@@ -253,15 +253,15 @@ int main()
                 CHECK(dr < 0.01f || dr > 359.99f);
             }
     }
-    // CTFArrowPanel::GetAngleRotation (flagstatus.cpp:167) as compiled at client 0x53f210: the angle is
-    // negated when the flag is on the view's right-hand dot < 0 (jae skips the negation); the patch
-    // takes jbe instead. patched(flag) == shipped(flag mirrored across forward), for every direction.
+    // CTFArrowPanel::GetAngleRotation (flagstatus.cpp:167) as compiled at client 0x544da0: the angle is
+    // negated when the flag is on the view's right-hand dot < 0 (0 vs dot, jbe skips the negation); the
+    // patch takes jae instead. patched(flag) == shipped(flag mirrored across forward), for every direction.
     {
         auto arrow = [](float fx, float fy, float dx, float dy, bool patched) {
             const float rx = fy, ry = -fx;                            // AngleVectors right = (sin y, -cos y)
             float ang = std::acos(std::fmin(1.f, std::fmax(-1.f, dx * fx + dy * fy)));
             const float dr = dx * rx + dy * ry;
-            const bool skip = patched ? !(dr > 0.f) : (dr >= 0.f);   // jbe / jae after comiss dr, 0
+            const bool skip = patched ? !(dr > 0.f) : (dr >= 0.f);   // jae / jbe after comiss 0, dr
             if (!skip) ang = -ang;
             return ang * 57.29578f;
         };
@@ -277,7 +277,7 @@ int main()
             }
     }
     // PASS Time's arrow (passtime_ball_offscreen_arrow.cpp:163): hud = (-y / aspect, -z), angle =
-    // atan2(hud.y, hud.x). The patch loads +1 instead of -1 into the x factor: that is the view-space
+    // atan2(hud.y, hud.x). The patch drops the sign flip on y: that is the view-space
     // point mirrored left-right (y -> -y), and on screen the angle becomes pi - angle.
     {
         const float aspect = 16.f / 9.f;

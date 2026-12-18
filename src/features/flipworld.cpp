@@ -540,7 +540,7 @@ static void __fastcall h_FlipPush2D(void* rcx, const void* view, int flags, void
 
 // CTFViewModel::CalcViewModelLag hook: sway under mirror (FlipMirrorSway)
 static constexpr const char* k_flipSwaySig =
-    "48 89 6C 24 10 48 89 74 24 18 57 48 81 EC 80 00 00 00 48 8B F1 49 8B F8 48 8B 0D ? ? ? ? 48 8B EA 48 8B 01 FF 50 70 84 C0 0F 85 ? ? ? ? 48 8B 05 ? ? ? ? 0F 57 C0 0F 2F 40 54";
+    "48 89 6C 24 10 48 89 74 24 18 57 48 81 EC 90 00 00 00 48 8B F1 49 8B F8 48 8B 0D ? ? ? ? 48 8B EA 48 8B 01 FF 50 70 84 C0 0F 85 ? ? ? ? 48 8B 05 ? ? ? ? 0F 29 7C 24 ? 0F 57 FF 0F 2F 78 54";
 using VmLag_t = void(__fastcall*)(void*, float*, float*, float*);
 static VmLag_t o_FlipVmLag = nullptr;
 

@@ -147,7 +147,7 @@ void ScoreboardHook_Install()
         "48 8B 5C 24 ? 48 8B 6C 24 ? 48 8B 74 24 ? 48 83 C4 ? 5F C3 CC CC CC CC 48 89 5C 24");
 
     uint8_t* fnOnCommand = PatternScan(hClient,
-        "48 89 5C 24 ? 57 48 83 EC ? 48 8B DA 48 8B F9 48 8B CB 48 8D 15 ? ? ? ? "
+        "48 89 5C 24 ? 57 48 81 EC ? ? ? ? 48 8B DA 48 8B F9 48 8B CB 48 8D 15 ? ? ? ? "
         "E8 ? ? ? ? 48 85 C0 74 ? 48 8B 0D");
 
     // call-site sigs: bytes start AT return addr in OnScoreBoardMouseRightRelease

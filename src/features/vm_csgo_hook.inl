@@ -9,10 +9,10 @@
 // Free function, called by CTFWeaponBase::AddViewmodelBob (vm 0) and CTFViewModel::AddViewModelBob
 // (vm 1), right before AddViewModelBobHelper applies m_flVerticalBob / m_flLateralBob -- which is
 // byte-for-byte CS:GO's helper, so replacing the calc is the whole CS:GO bob.
-// client.dll x64 RVA 0x70d110 (2026-09-17), unique. Its first reads: player+0x178/0x17c
+// client.dll x64 RVA 0x714220 (build 27429267), unique. Its first reads: player+0x178/0x17c
 // (m_vecVelocity), state +0/+4/+8/+C/+10, gpGlobals +0xC curtime / +0x10 frametime.
 static const char* const kVmCsBobSigs[] = {
-    "40 53 48 81 EC ? ? ? ? 0F 29 B4 24 ? ? ? ? 48 8B DA 44 0F 29 4C 24 ? 45 0F 57 C9 44 0F 29 54 24 ? 48 85 D2 0F 84 ? ? ? ? 48 8B 05 ? ? ? ? F3 0F 10 05",
+    "48 8B C4 53 48 81 EC ? ? ? ? 0F 29 78 D8 48 8B DA 44 0F 29 48 B8 0F 57 FF 44 0F 29 50 A8 48 85 D2 0F 84 ? ? ? ? 48 8B 05 ? ? ? ? F3 0F 10 05",
     nullptr
 };
 
@@ -106,12 +106,12 @@ static void VmCs_Install(HMODULE client)
     for (int i = 0; kVmCsBobSigs[i] && !addr; ++i) addr = PatternScan(client, kVmCsBobSigs[i]);
     if (!addr) { DebugLog("vmcs: CalcViewModelBobHelper pattern NOT FOUND"); return; }
 
-    // gpGlobals: "mov rax, [rip+X]; ucomiss xmm9, [rax+10h]" (the frametime == 0 test)
+    // gpGlobals: "mov rax, [rip+X]; movss xmm0, [rax+10h]" (the frametime == 0 test)
     for (int i = 0; i < 0x100; ++i)
     {
         const uint8_t* p = addr + i;
-        if (p[0] == 0x48 && p[1] == 0x8B && p[2] == 0x05 && p[7] == 0x44 && p[8] == 0x0F && p[9] == 0x2E
-            && p[10] == 0x48 && p[11] == 0x10)
+        if (p[0] == 0x48 && p[1] == 0x8B && p[2] == 0x05 && p[7] == 0xF3 && p[8] == 0x0F && p[9] == 0x10
+            && p[10] == 0x40 && p[11] == 0x10)
         {
             const int32_t disp = *reinterpret_cast<const int32_t*>(p + 3);
             s_vmCsGlobalsPP = reinterpret_cast<VmCsGlobals**>(const_cast<uint8_t*>(p) + 7 + disp);
