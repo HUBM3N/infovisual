@@ -1,6 +1,6 @@
-// Gate test for the config value parser (src/features/cfgparse.h).
+// Gate test for the config value parser (src/features/core/cfgparse.h).
 // Build + run:  cmake --build build --config Release --target cfgparse_test && build\Release\cfgparse_test.exe
-#include "../src/features/cfgparse.h"
+#include "../src/features/core/cfgparse.h"
 #include <cstdio>
 
 static int s_failed = 0;

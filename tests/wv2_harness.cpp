@@ -1,4 +1,4 @@
-// Integration harness for src/features/webview2host.cpp -- the WebView2 engine, outside TF2.
+// Integration harness for src/features/web/webview2host.cpp -- the WebView2 engine, outside TF2.
 // Not a gate test (needs the WebView2 runtime + network, takes seconds). Run before shipping
 // engine changes:
 //   wv2_harness play  <url> <seconds> <out.bmp> [smooth]   PASS = a <video> advanced, frames arrived
@@ -9,8 +9,8 @@
 //   wv2_harness playpause <url>                    PASS = Remove pauses, Place plays (and from 0) on a real site
 //   wv2_harness lifecycle                         PASS = resize, clear, fast stop, restart
 // Muted throughout. Prints every engine event.
-#include "features/webview2host.h"
-#include "features/websurf_js.h"
+#include "features/web/webview2host.h"
+#include "features/web/websurf_js.h"
 
 #include <windows.h>
 #include <cstdio>
@@ -415,7 +415,7 @@ static int CapGate()
     return ok ? 0 : 1;
 }
 
-int main(int argc, char** argv)
+static int Run(int argc, char** argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "capgate")) return CapGate();
     if (argc >= 2 && !strcmp(argv[1], "lifecycle")) return Lifecycle();
@@ -427,4 +427,15 @@ int main(int argc, char** argv)
         return Play(argv[2], atoi(argv[3]), argv[4], argc >= 6 && !strcmp(argv[5], "smooth"));
     printf("usage: wv2_harness play <url> <seconds> <out.bmp> | wv2_harness input\n");
     return 2;
+}
+
+// after Stop no callback object of ours may still be referenced: eject frees the DLL on that (thread.cpp)
+int main(int argc, char** argv)
+{
+    int rc = Run(argc, argv);
+    if (rc == 2) return rc;
+    unsigned live = wv2::LiveObjects();
+    for (int i = 0; live && i < 50; ++i) { Sleep(100); live = wv2::LiveObjects(); }
+    printf("live callback objects after stop: %u %s\n", live, live ? "FAIL" : "ok");
+    return live ? 1 : rc;
 }

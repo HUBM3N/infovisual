@@ -1,6 +1,6 @@
-// Gate test for minesweeper rules (src/features/minesweeper.h).
+// Gate test for minesweeper rules (src/features/misc/minesweeper.h).
 // Build + run:  cmake --build build --config Release --target minesweeper_test && build\Release\minesweeper_test.exe
-#include "../src/features/minesweeper.h"
+#include "../src/features/misc/minesweeper.h"
 #include <cstdio>
 
 static int s_failed = 0;

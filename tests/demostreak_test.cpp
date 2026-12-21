@@ -1,10 +1,10 @@
-// Gate test for the killstreak carry-over across demos (src/features/demostreak.h): a new demo
+// Gate test for the killstreak carry-over across demos (src/features/items/demostreak.h): a new demo
 // keeps the streak the last one ended on, a rewind (same file reloaded, tick backwards) goes back
 // to what the demo was loaded with instead of counting the replayed kills twice, a death still
 // ends it, and live play is untouched. Same file in dih and fpsoverlay.
 //
 // Build + run: cmake --build build --config Release --target demostreak_test && build\Release\demostreak_test.exe
-#include "../src/features/demostreak.h"
+#include "../src/features/items/demostreak.h"
 #include <cstdio>
 
 static int s_failed = 0, s_checks = 0;

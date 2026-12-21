@@ -1,8 +1,8 @@
-// Gate test for Flip World's engine-free logic (src/features/flipmath.h).
+// Gate test for Flip World's engine-free logic (src/features/world/flipmath.h).
 // Build + run:  cmake --build build --config Release --target flipworld_test && build\Release\flipworld_test.exe
 // Every model below is written from the disassembly quoted next to it, not from memory, so a
 // change that breaks the real game's contract breaks a CHECK here.
-#include "../src/features/flipmath.h"
+#include "../src/features/world/flipmath.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>

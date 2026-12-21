@@ -1,6 +1,6 @@
-// Gate test for the color correction tone curve (src/features/cccurve.h).
+// Gate test for the color correction tone curve (src/features/postfx/cccurve.h).
 // Build + run:  cmake --build build --config Release --target cccurve_test && build\Release\cccurve_test.exe
-#include "../src/features/cccurve.h"
+#include "../src/features/postfx/cccurve.h"
 #include <cstdio>
 #include <cstring>
 

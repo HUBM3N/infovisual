@@ -21,9 +21,13 @@ static constexpr int k_wmMaxItems = 16;
 struct FontEntry { std::string displayName; std::string fullPath; };
 
 // -- Image overlay ----------------------------------------------------------
-static constexpr int k_imgMaxSlots = 8;
+// Any number of images. g_imgSlots belongs to the render thread: config load hands over a whole
+// new list (Img_SetList), the menu only flags `remove` (this frame may still draw the texture).
+inline std::atomic<int> g_imgNextId{1000};   // above the FILEPICK_ ids
 
 struct OverlayImageSlot {
+    int     id         = g_imgNextId++;   // stays put when earlier images go (file picker, drag)
+    bool    remove     = false;
     bool    enabled    = false;
     char    path[MAX_PATH] = {};
     float   scale      = 1.f;
@@ -206,19 +210,7 @@ struct MediaPlayerState {
 };
 
 // -- Attribute injection ------------------------------------------------------
-// CEconItemAttribute -- layout verified against SkinChanger.cpp reference.
-// The void* pad at offset 0 is CRITICAL: without it every field is misaligned.
-struct CEconItemAttribute
-{
-    void*    pad = nullptr;
-    uint32_t m_iAttributeDefinitionIndex = 0;
-    uint32_t _align32 = 0;
-    union { int m_iRawValue32; float m_flValue; };
-    int m_nRefundableCurrency = 0;
-
-    CEconItemAttribute(uint16_t idx, float val)
-        : pad(nullptr), m_iAttributeDefinitionIndex(idx), _align32(0), m_flValue(val), m_nRefundableCurrency(0) {}
-};
+#include "econattr.h"   // CEconItemAttribute
 
 struct CUtlMemory_Attr { CEconItemAttribute* m_pMemory; int m_nAllocationCount; int m_nGrowSize; };
 struct CUtlVector_Attr

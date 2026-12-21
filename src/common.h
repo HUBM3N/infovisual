@@ -261,15 +261,24 @@ public:
 template<typename Ret, typename Self, typename... Args>
 inline Ret VCall(Self* self, int idx, Args... args) {
     using Fn = Ret(__fastcall*)(Self*, Args...);
-    Ret result{};
-    __try {
-        void** vtbl = *(void***)self;
-        if (reinterpret_cast<uintptr_t>(vtbl) < 0x10000) return result;
-        Fn fn = reinterpret_cast<Fn>(vtbl[idx]);
-        if (reinterpret_cast<uintptr_t>(fn) < 0x10000) return result;
-        result = fn(self, args...);
-    } __except(EXCEPTION_EXECUTE_HANDLER) {}
-    return result;
+    if constexpr (std::is_void_v<Ret>) {
+        __try {
+            void** vtbl = *(void***)self;
+            if (reinterpret_cast<uintptr_t>(vtbl) < 0x10000) return;
+            Fn fn = reinterpret_cast<Fn>(vtbl[idx]);
+            if (reinterpret_cast<uintptr_t>(fn) >= 0x10000) fn(self, args...);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    } else {
+        Ret result{};
+        __try {
+            void** vtbl = *(void***)self;
+            if (reinterpret_cast<uintptr_t>(vtbl) < 0x10000) return result;
+            Fn fn = reinterpret_cast<Fn>(vtbl[idx]);
+            if (reinterpret_cast<uintptr_t>(fn) < 0x10000) return result;
+            result = fn(self, args...);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {}
+        return result;
+    }
 }
 
 struct IEngineClient   {};
@@ -368,13 +377,8 @@ __declspec(noinline) static uint8_t* PatternScan_SEH(
     return result;
 }
 
-static uint8_t* PatternScan(HMODULE mod, const char* ida_pattern)
+inline std::vector<PatternScanToken> PatternParse(const char* ida_pattern)
 {
-    MODULEINFO mi{};
-    GetModuleInformation(GetCurrentProcess(), mod, &mi, sizeof(mi));
-    auto base = (uint8_t*)mi.lpBaseOfDll;
-    size_t sz  = mi.SizeOfImage;
-
     std::vector<PatternScanToken> pat;
     const char* p = ida_pattern;
     while (*p)
@@ -391,8 +395,16 @@ static uint8_t* PatternScan(HMODULE mod, const char* ida_pattern)
         }
     }
 
+    return pat;
+}
+
+static uint8_t* PatternScan(HMODULE mod, const char* ida_pattern)
+{
+    MODULEINFO mi{};
+    GetModuleInformation(GetCurrentProcess(), mod, &mi, sizeof(mi));
+    const std::vector<PatternScanToken> pat = PatternParse(ida_pattern);
     if (pat.empty()) return nullptr;
-    return PatternScan_SEH(base, sz, pat.data(), pat.size());
+    return PatternScan_SEH((uint8_t*)mi.lpBaseOfDll, mi.SizeOfImage, pat.data(), pat.size());
 }
 
 // ---- IMaterialVar ------------------------------------------

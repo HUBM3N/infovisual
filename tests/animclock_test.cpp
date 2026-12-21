@@ -1,6 +1,6 @@
-// Gate test for the overlay animation clock (src/features/animclock.h).
+// Gate test for the overlay animation clock (src/features/core/animclock.h).
 // Build + run:  cmake --build build --config Release --target animclock_test && build\Release\animclock_test.exe
-#include "../src/features/animclock.h"
+#include "../src/features/core/animclock.h"
 #include <cmath>
 #include <cstdio>
 

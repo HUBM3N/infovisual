@@ -1,6 +1,7 @@
 #pragma once
 #include "types.h"
-#include "features/cccurve.h"
+#include "features/postfx/cccurve.h"
+#include "features/postfx/fx_vars.h"
 
 // Extern declarations for all file-scope globals defined in dllmain.cpp.
 // Include this header in any feature .cpp file that needs access to shared state.
@@ -72,7 +73,7 @@ extern bool                   g_menuBgBlur;
 extern IDirect3DSurface9* g_blurBBSurf;
 extern int                g_blurBBW;
 extern int                g_blurBBH;
-// Bloom (features/bloom.cpp) -- the bright part of the frame bled into a glow. Reads the
+// Bloom (features/postfx/bloom.cpp) -- the bright part of the frame bled into a glow. Reads the
 // finished frame and nothing else: no depth, no view setup, any card that takes ps_2_0.
 extern bool  g_bloomEnable;
 extern float g_bloomIntensity;   // how much glow is added, 0..3
@@ -103,7 +104,7 @@ extern IDirect3DTexture9*     g_ccInputTex;
 extern IDirect3DSurface9*     g_ccInputSurf;
 extern IDirect3DTexture9*     g_ccOutTex;
 extern IDirect3DSurface9*     g_ccOutSurf;
-extern OverlayImageSlot g_imgSlots[k_imgMaxSlots];
+extern std::vector<OverlayImageSlot> g_imgSlots;
 extern int g_imgSelectedSlot;
 extern int g_imgDragSlot;
 extern bool g_enableImageOverlay;
@@ -111,8 +112,8 @@ extern bool g_enablePureBypass;
 extern bool g_enableCheatsbypass;
 extern bool g_menuSnow;
 
-// ---- Screen effects off the resolved z buffer (features/screenfx.cpp) --------------
-// Ambient occlusion (features/ssao.cpp) -- three fullscreen ps_3_0 passes.
+// ---- Screen effects off the resolved z buffer (features/postfx/screenfx.cpp) --------------
+// Ambient occlusion (features/postfx/ssao.cpp) -- three fullscreen ps_3_0 passes.
 extern bool  g_aoEnable;
 extern float g_aoIntensity;    // exponent on the term, 1 = as gathered
 extern float g_aoRadius;       // world units the gather reaches
@@ -126,7 +127,7 @@ extern bool  g_aoViewmodel;    // keep the gun out of it (raw depth < 0.1 is the
 extern bool  g_aoFogFade;      // stop the term where this DLL's own fog override has taken over
 extern bool  g_aoDebug;        // draw the term instead of multiplying it into the frame
 
-// Depth of field (features/dof.cpp) -- up to five passes off the same depth.
+// Depth of field (features/postfx/dof.cpp) -- up to five passes off the same depth.
 extern bool  g_dofEnable;
 extern bool  g_dofAutoFocus;      // focus on whatever the crosshair is pointing at
 extern float g_dofDistance;       // manual focal distance, units, when auto focus is off
@@ -141,19 +142,19 @@ extern bool  g_dofNearBlur;       // blur what is in FRONT of the focus, with th
 extern bool  g_dofViewmodelSharp; // hold the gun sharp whatever the focus is doing
 extern bool  g_dofSmooth;         // the separable gaussian that closes the spiral's gaps
 
-// Frame blending (features/frameblend.cpp) -- real motion blur off the same depth: a velocity
+// Frame blending (features/postfx/frameblend.cpp) -- real motion blur off the same depth: a velocity
 // buffer, a tile chain, and a reconstruction gather. Runs twice a frame -- the world and the
 // players in the game's post slot, the gun from ViewDrawFade once it has been drawn.
 extern bool  g_fbEnable;
 extern float g_fbShutter;     // how long the shutter stays open, ms. The whole look lives here.
 extern float g_fbAmount;      // the world's share of it, 0 = camera and players sharp
 extern bool  g_fbPlayers;     // other players get their own velocity, not just the camera's
-extern bool  g_fbViewmodel;   // the gun's animation, off its bone matrices (features/fbbones.h)
+extern bool  g_fbViewmodel;   // the gun's animation, off its bone matrices (features/postfx/fbbones.h)
 extern float g_fbVmAmount;    // and how much of it, 0..64 -- animation streaks are small
 extern int   g_fbSamples;     // tap CAP, 4..64. The streak picks the count; this is the ceiling.
 extern float g_fbMaxStreak;   // longest streak, as a fraction of screen height
 
-// ---- Web on surface (features/websurface.cpp) -------------------------------------
+// ---- Web on surface (features/web/websurface.cpp) -------------------------------------
 // A Steam browser drawn as a panel and/or pasted onto a world surface. See websurface.h
 // for what ISteamHTMLSurface can and cannot do (no volume api, no extensions, no DRM).
 extern bool  g_webEnable;
@@ -959,6 +960,7 @@ extern std::atomic<uint32_t>  g_vehFaultCount;
 extern std::atomic<uintptr_t> g_vehLastAddr;
 extern std::atomic<uint32_t>  g_vehDumpCount;
 extern std::atomic<int>   g_presentCount;
+extern std::atomic<uint64_t> g_presentTicks;   // QPC ticks spent in h_Present before the real Present
 extern std::atomic<int>   g_fsnStage;
 extern PersistCrashData* g_crashData;
 extern HANDLE             g_hVEH;
@@ -1011,6 +1013,25 @@ extern bool s_snowSpriteDirty;
 
 void SetPhase(const char* p);
 void DebugLog(const char* fmt, ...);
+// In every small hook: eject drains this count before the trampolines are freed.
+struct MiscHookGuard {
+    MiscHookGuard()  { ++g_miscHookDepth; }
+    ~MiscHookGuard() { --g_miscHookDepth; }
+};
+// Hook a resolved address. *orig stays null when it failed.
+inline bool InstallHookAt(void* addr, const char* tag, void* detour, void** orig)
+{
+    if (!addr) return false;
+    const MH_STATUS st = MH_CreateHook(addr, detour, orig);
+    if (st != MH_OK) {
+        *orig = nullptr;
+        DebugLog("%s: MH_CreateHook failed st=%d", tag, (int)st);
+        return false;
+    }
+    MH_EnableHook(addr);
+    DebugLog("%s: hooked at %p", tag, addr);
+    return true;
+}
 void GetGameDir(char* out);   // out: MAX_PATH chars. Folder of tf_win64.exe (holds tf\materials).
 void ConsoleColorPrint(uint8_t r, uint8_t g, uint8_t b, const char* msg);
 void ResetFSNState();
@@ -1023,6 +1044,7 @@ extern CTFRevolver_GetWeaponCrosshairScale_t o_CTFRevolver_GetWeaponCrosshairSca
 void __fastcall h_CTFRevolver_GetWeaponCrosshairScale(void* rcx, float& flScale);
 bool EngineSetAttribute(CAttributeList* pList, uint32_t index, float value);
 void TriggerForceFullUpdate(const char* reason = "");
+extern DWORD g_fullUpdateTick;   // GetTickCount of our last cl_fullupdate, 0 = none this map
 int  Skin_FindWeaponRedir(int skinDef);
 void ResolveSheenSigs();
 void InstallEquipRegionHook();
@@ -1189,12 +1211,13 @@ inline bool IsInGame()
     return r;
 }
 
-// Overlay animation clock (features/animclock.h, ticked once per Present in render.cpp): game time, so
+// Overlay animation clock (features/core/animclock.h, ticked once per Present in render.cpp): game time, so
 // host_framerate recordings, host_timescale, demo_timescale and pause carry the overlay animations with them.
 // Menu and real-world timers must not use it. AnimTime / AnimTimeMs are safe from any thread.
 double   AnimTime();     // seconds since inject, game time
 uint64_t AnimTimeMs();
 float    AnimDt();       // game seconds this overlay frame (render thread)
+double   GameClockStep(double realDt);   // same rules for a caller with its own real dt (any thread)
 
 inline bool IsLocalPlayerAlive()
 {

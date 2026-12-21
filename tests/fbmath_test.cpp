@@ -1,4 +1,4 @@
-// Gate test for frame blending's maths (src/features/fbmath.h), which is everything the
+// Gate test for frame blending's maths (src/features/postfx/fbmath.h), which is everything the
 // velocity buffer is built out of.
 //
 // The claims under test are IDENTITIES, not approximations, so the oracle here never calls the
@@ -23,7 +23,11 @@
 //
 // Build + run:
 //   cmake --build build --config Release --target fbmath_test && build\Release\fbmath_test.exe
-#include "../src/features/fbmath.h"
+#include <stdint.h>
+#include <windows.h>
+#undef NEAR
+#include "../src/features/postfx/fbmath.h"
+#include "../src/features/postfx/fbbones.h"
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -429,8 +433,8 @@ static void TestShaderHeaders()
 {
     const std::string dir = FB_SRC_DIR;
 
-    const char* names[5] = { "fx_fb_velocity", "fx_fb_tile_h", "fx_fb_tile_v",
-                             "fx_fb_neighbour", "fx_fb_gather" };
+    const char* names[6] = { "fx_fb_velocity", "fx_fb_tile_h", "fx_fb_tile_v",
+                             "fx_fb_neighbour", "fx_fb_gather", "fx_fb_trail" };
 
     for (const char* n : names) {
         const std::string src = Slurp((dir + "/" + n + ".hlsl").c_str());
@@ -477,6 +481,264 @@ static void TestShaderHeaders()
     }
 }
 
+static const float k_o0[3] = { 0.f, 0.f, 0.f };
+
+// shutter window (fbmath.h SwayHistory::CameraAt, csgo botox camera_at)
+static void TestCameraAt()
+{
+    float ang[3], org[3], fov;
+
+    // empty ring: no history
+    {
+        fbm::SwayHistory h;
+        CHECK(h.CameraAt(1.0, ang, org, fov) < 0.0);
+    }
+    // a day of uptime, 250 fps, yaw 100 deg/s, walking 250 u/s, zooming: 8 ms back lands
+    // exactly two samples back, every channel lerped -- double time keeps the ms
+    {
+        fbm::SwayHistory h;
+        const double base = 86400.0;
+        for (int i = 0; i < 100; ++i) {
+            const float a[3] = { 0.f, i * 0.4f, 0.f };
+            const float o[3] = { i * 1.f, 0.f, 0.f };
+            h.Sample(a, o, 90.f - i * 0.1f, base + i * 0.004);
+        }
+        const double now = base + 99 * 0.004;
+        const double reached = h.CameraAt(now - 0.008, ang, org, fov);
+        CheckNear("window time", (float)((now - reached) * 1000.0), 8.f, 1e-3f, __LINE__);
+        CheckNear("window yaw", ang[1], 97 * 0.4f, 1e-3f, __LINE__);
+        CheckNear("window origin", org[0], 97.f, 1e-3f, __LINE__);
+        CheckNear("window fov", fov, 90.f - 9.7f, 1e-3f, __LINE__);
+
+        // half way between samples lerps
+        h.CameraAt(now - 0.006, ang, org, fov);
+        CheckNear("window lerp", org[0], 97.5f, 1e-3f, __LINE__);
+
+        // now or later = the newest sample
+        CHECK(h.CameraAt(now + 1.0, ang, org, fov) == now);
+        CheckNear("window newest", org[0], 99.f, 1e-3f, __LINE__);
+
+        // older than the ring: clamped to the oldest sample (28 of 128 slots were never written)
+        CheckNear("window oldest", (float)(h.CameraAt(base - 1.0, ang, org, fov) - base), 0.f, 1e-6f, __LINE__);
+        CheckNear("window oldest org", org[0], 0.f, 1e-3f, __LINE__);
+    }
+    // a stall (> 1/15 s between samples) is never lerped across: stop at the near side
+    {
+        fbm::SwayHistory h;
+        const float a[3] = { 0.f, 0.f, 0.f };
+        const float o0[3] = { 0.f, 0.f, 0.f }, o1[3] = { 10.f, 0.f, 0.f }, o2[3] = { 11.f, 0.f, 0.f };
+        h.Sample(a, o0, 90.f, 0.0);
+        h.Sample(a, o1, 90.f, 0.5);     // half a second missing
+        h.Sample(a, o2, 90.f, 0.504);
+        const double reached = h.CameraAt(0.504 - 0.06, ang, org, fov);
+        CheckNear("stall stop", (float)reached, 0.5f, 1e-6f, __LINE__);
+        CheckNear("stall org", org[0], 10.f, 1e-3f, __LINE__);
+    }
+    // teleport (> 128 u in one sample) empties the ring: the window never streaks across it
+    {
+        fbm::SwayHistory h;
+        const float a[3] = { 0.f, 0.f, 0.f };
+        for (int i = 0; i < 10; ++i) {
+            const float o[3] = { i * 1.f, 0.f, 0.f };
+            h.Sample(a, o, 90.f, i * 0.004);
+        }
+        const float jump[3] = { 5000.f, 0.f, 0.f };
+        h.Sample(a, jump, 90.f, 10 * 0.004);
+        CHECK(h.filled == 1);
+        CHECK(h.CameraAt(10 * 0.004 - 0.008, ang, org, fov) == 10 * 0.004);
+        CheckNear("teleport org", org[0], 5000.f, 1e-3f, __LINE__);
+    }
+}
+
+// viewmodel sway + trail blend (fbmath.h, csgo botox sway_* / m_blend)
+static void TestSwayAndTrail()
+{
+    // a still camera never sways; a yaw turn slides the gun sideways and only sideways
+    {
+        fbm::SwayHistory h;
+        const float still[3] = { 0.f, 90.f, 0.f };
+        for (int i = 0; i < 100; ++i) h.Sample(still, k_o0, 90.f, i * 0.004);
+        float v[3];
+        CHECK(fbm::SwayVelocity(h, 99 * 0.004f, 0.1f, 5.f, v));
+        CHECK(std::fabs(v[0]) < 1e-3f && std::fabs(v[1]) < 1e-3f && std::fabs(v[2]) < 1e-3f);
+    }
+    {
+        fbm::SwayHistory h;
+        for (int i = 0; i < 100; ++i) {
+            const float a[3] = { 0.f, 90.f + i * 0.4f, 0.f };   // 100 deg/s left
+            h.Sample(a, k_o0, 90.f, i * 0.004);
+        }
+        float at[3];
+        CHECK(fbm::SwayAt(h, 99 * 0.004f, 0.1f, 5.f, at));
+        CHECK(std::fabs(at[0]) > 0.1f);          // slid sideways
+        CHECK(std::fabs(at[1]) < 1e-3f);         // never up
+        float v[3];
+        CHECK(fbm::SwayVelocity(h, 99 * 0.004f, 0.1f, 5.f, v));
+        CHECK(std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]));
+
+        // interp 0 (TF2's own default) answers nothing, never garbage
+        CHECK(!fbm::SwayAt(h, 99 * 0.004f, 0.f, 5.f, at));
+    }
+    // angle wrap: 179 -> -179 is two degrees, not 358
+    {
+        fbm::SwayHistory h;
+        const float a0[3] = { 0.f, 179.f, 0.f }, a1[3] = { 0.f, -179.f, 0.f };
+        h.Sample(a0, k_o0, 90.f, 0.0); h.Sample(a1, k_o0, 90.f, 1.0);
+        float out[3];
+        CHECK(h.AnglesAt(0.5f, out));
+        CheckNear("wrap midpoint", std::fabs(fbm::NormAngle(out[1])), 180.f, 1e-3f, __LINE__);
+    }
+    // the shift is clamped, not dropped
+    {
+        const float fast[3] = { 1e5f, 0.f, 0.f };
+        float s[3];
+        fbm::SwayShift(fast, 0.008f, 8.f, 1.f, s);
+        CheckNear("sway clamp", std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]), 4.f, 1e-3f, __LINE__);
+        CHECK(s[0] < 0.f);   // back along the motion
+    }
+    // trail: off at 0, capped at 0.9, frame-rate independent per unit time
+    {
+        CHECK(fbm::TrailBlend(0.004f, 0.008f, 0.f) == 0.f);
+        CHECK(fbm::TrailBlend(0.0001f, 0.008f, 12.f) <= 0.9f);
+        const float b60  = fbm::TrailBlend(1.f / 60.f, 0.008f, 4.f);
+        const float b240 = fbm::TrailBlend(1.f / 240.f, 0.008f, 4.f);
+        CheckNear("trail fps", b240 * b240 * b240 * b240, b60, 1e-4f, __LINE__);
+    }
+}
+
+// 5. THE GUN'S BONES COME FROM DrawViewModels ONLY. A weapon-path model drawn anywhere else at
+// entity -1 (ragdoll wearables, client props) used to publish as the gun's set -- seen in
+// debug.log while dead. Fails with the window gate removed from FbBones::Collect.
+static void TestBoneWindow()
+{
+    // what Collect reads: DrawModelState_t -> studiohdr_t (numbones 0x9C), ModelRenderInfo_t
+    // (pModel 0x20, pModelToWorld 0x28), the bone array
+    static unsigned char hdr[0x100] = {};
+    const int boneCount = 2;
+    std::memcpy(hdr + FbBones::kStudioNumBones, &boneCount, sizeof(boneCount));
+    const void* state[1] = { hdr };
+
+    static const float m2w[12] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0 };
+    static int modelTag = 0;
+    unsigned char info[0x48] = {};
+    const void* model = &modelTag;
+    const float* m2wp = m2w;
+    std::memcpy(info + FbBones::kMriModel, &model, sizeof(model));
+    std::memcpy(info + FbBones::kMriModelToWorld, &m2wp, sizeof(m2wp));
+
+    FbBones::Mat34 bones[2] = {};
+    for (auto& b : bones) { b.m[0][0] = b.m[1][1] = b.m[2][2] = 1.f; }
+    bones[1].m[0][3] = 5.f;   // a second pick, past the 0.5u duplicate cut
+
+    FbBones::Flush();
+
+    // outside the window: a world draw, whatever its name says
+    FbBones::SetViewmodelPass(false);
+    FbBones::Collect(state, info, bones, true, 1, 0.004, 0.008);
+    FbBones::Collect(state, info, bones, true, 2, 0.008, 0.008);
+    CHECK(FbBones::Read().count == 0);
+
+    // inside it: the gun, two frames running = one published set
+    FbBones::SetViewmodelPass(true);
+    FbBones::Collect(state, info, bones, true, 3, 0.012, 0.008);
+    FbBones::Collect(state, info, bones, true, 4, 0.016, 0.008);
+    const FbBones::Set set = FbBones::Read();
+    CHECK(set.count == 2);
+    CHECK(set.weapon == 2);
+    CHECK(set.frame == 4);
+
+    FbBones::Flush();
+}
+
+// 6. THE GUN'S STREAK IS THE SHUTTER, NOT A FRAME STRETCHED TO IT. Same swing at any frametime pattern must
+// hand back the same transform: pose one shutter ago vs now. The old one-frame step x shutter / frametime
+// changed length with every frametime swing.
+static float BoneTurnDeg(const FbBones::Proxy& p)
+{
+    float c = (p.rot[0][0] + p.rot[1][1] + p.rot[2][2] - 1.f) * 0.5f;
+    c = c < -1.f ? -1.f : (c > 1.f ? 1.f : c);
+    return std::acos(c) * 180.f / 3.14159265f;
+}
+
+static void TestBoneShutter()
+{
+    static unsigned char hdr[0x100] = {};
+    const int boneCount = 2;
+    std::memcpy(hdr + FbBones::kStudioNumBones, &boneCount, sizeof(boneCount));
+    const void* state[1] = { hdr };
+    static int tag = 0;
+    const void* model = &tag;
+
+    const auto run = [&](const double* dts, int nDts, int frames, float degPerSec, float rideDegPerSec, double shutter,
+                         int popFrame, FbBones::Set& out)
+    {
+        FbBones::Flush();
+        FbBones::SetViewmodelPass(true);
+        double t = 100000.0;   // a day of uptime: double time
+        for (int i = 1; i <= frames; ++i) {
+            t += dts[i % nDts];
+            const float k = 3.14159265f / 180.f;
+            const float ride = (float)((t - 100000.0) * rideDegPerSec) * k;
+            const float own  = (float)((t - 100000.0) * degPerSec + (i >= popFrame ? 90.0 : 0.0)) * k;
+
+            // gun rides 9000u from the world origin and turns; the bone turns on its own on top
+            const float o[3] = { 9000.f, -4000.f + (float)((t - 100000.0) * 300.0), 64.f };
+            const float m2w[12] = { std::cos(ride), -std::sin(ride), 0, o[0],
+                                    std::sin(ride),  std::cos(ride), 0, o[1],  0, 0, 1, o[2] };
+            unsigned char info[0x48] = {};
+            const float* m2wp = m2w;
+            std::memcpy(info + FbBones::kMriModel, &model, sizeof(model));
+            std::memcpy(info + FbBones::kMriModelToWorld, &m2wp, sizeof(m2wp));
+
+            FbBones::Mat34 bones[2] = {};
+            const float a = ride + own;
+            for (int b = 0; b < 2; ++b) {
+                bones[b].m[0][0] = std::cos(a); bones[b].m[0][1] = -std::sin(a);
+                bones[b].m[1][0] = std::sin(a); bones[b].m[1][1] =  std::cos(a);
+                bones[b].m[2][2] = 1.f;
+                const float r = b ? 5.f : 0.f;
+                bones[b].m[0][3] = o[0] + r * std::cos(a);
+                bones[b].m[1][3] = o[1] + r * std::sin(a);
+                bones[b].m[2][3] = o[2];
+            }
+            FbBones::Collect(state, info, bones, true, i, t, shutter);
+        }
+        out = FbBones::Read();
+    };
+
+    FbBones::Set s;
+    const double even[1] = { 0.004 }, rough[4] = { 0.001, 0.005, 0.002, 0.004 }, slow[1] = { 1.0 / 60.0 };
+
+    // 400 deg/s for 8 ms = 3.2 deg, whatever the frames did. Ride (turning 200 deg/s, running) never leaks in.
+    run(even, 1, 40, 400.f, 200.f, 0.008, 1000, s);
+    CHECK(s.count == 2 && s.weapon == 2);
+    NEAR("shutter even", BoneTurnDeg(s.proxy[1]), 3.2f, 0.05f);
+    NEAR("shutter span", s.span * 1000.f, 8.f, 0.01f);
+    for (int end = 40; end < 44; ++end) {
+        run(rough, 4, end, 400.f, 200.f, 0.008, 1000, s);
+        NEAR("shutter rough", BoneTurnDeg(s.proxy[1]), 3.2f, 0.05f);
+    }
+    // shutter shorter than a frame (60 fps recording): lerped inside the last step
+    run(slow, 1, 40, 400.f, 200.f, 0.008, 1000, s);
+    NEAR("shutter slow", BoneTurnDeg(s.proxy[1]), 3.2f, 0.05f);
+
+    // tip of the bone came from where it was: 5u arm, 3.2 deg
+    const float d[3] = { s.proxy[1].centerThen[0] - s.proxy[1].center[0], s.proxy[1].centerThen[1] - s.proxy[1].center[1],
+                         s.proxy[1].centerThen[2] - s.proxy[1].center[2] };
+    NEAR("shutter step", std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), 5.f * 3.2f * 3.14159265f / 180.f, 0.01f);
+
+    // a bone that only rode is the identity
+    run(even, 1, 40, 0.f, 200.f, 0.008, 1000, s);
+    NEAR("rider still", BoneTurnDeg(s.proxy[1]), 0.f, 0.06f);
+
+    // weapon switch on the last frame: never streaks across the pop, list keeps its shape
+    run(even, 1, 40, 400.f, 200.f, 0.008, 40, s);
+    CHECK(s.count == 2);
+    NEAR("pop sharp", BoneTurnDeg(s.proxy[1]), 0.f, 0.06f);
+
+    FbBones::Flush();
+}
+
 int main()
 {
     TestWorldReprojection();
@@ -484,6 +746,10 @@ int main()
     TestBoneRows();
     TestPowerTransform();
     TestShaderHeaders();
+    TestCameraAt();
+    TestSwayAndTrail();
+    TestBoneWindow();
+    TestBoneShutter();
 
     std::printf("%s -- %d checks, %d failed\n", s_failed ? "FAILED" : "PASSED", s_checks, s_failed);
     return s_failed ? 1 : 0;

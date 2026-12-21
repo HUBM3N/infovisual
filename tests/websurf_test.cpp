@@ -1,11 +1,11 @@
-// Gate test for the web surface's engine-free math (src/features/websurf_math.h).
+// Gate test for the web surface's engine-free math (src/features/web/websurf_math.h).
 // Build + run:  cmake --build build --config Release --target websurf_test && build\Release\websurf_test.exe
 //
 // What it is here to catch: a screen whose text comes out backwards, a crosshair that clicks
 // somewhere other than where it points, a rounded outline that walks off the quad, and the matrix
 // transpose the fixed-function pipeline depends on.
-#include "../src/features/websurf_math.h"
-#include "../src/features/webview2host.h"
+#include "../src/features/web/websurf_math.h"
+#include "../src/features/web/webview2host.h"
 #include <cstdio>
 
 static int s_failed = 0;

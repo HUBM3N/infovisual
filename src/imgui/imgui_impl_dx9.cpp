@@ -49,6 +49,7 @@ struct ImGui_ImplDX9_Data
     LPDIRECT3DVERTEXBUFFER9     pVB;
     LPDIRECT3DINDEXBUFFER9      pIB;
     LPDIRECT3DTEXTURE9          FontTexture;
+    IDirect3DStateBlock9*       StateBlock;   // kept across frames: creating one per frame is the slow part
     int                         VertexBufferSize;
     int                         IndexBufferSize;
 
@@ -157,6 +158,8 @@ void ImGui_ImplDX9_RenderDrawData(ImDrawData* draw_data)
     // Avoid rendering when minimized
     if (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f)
         return;
+    if (draw_data->CmdListsCount == 0)   // nothing on screen: skip the state save/restore too
+        return;
 
     // Create and grow buffers if needed
     ImGui_ImplDX9_Data* bd = ImGui_ImplDX9_GetBackendData();
@@ -176,14 +179,23 @@ void ImGui_ImplDX9_RenderDrawData(ImDrawData* draw_data)
     }
 
     // Backup the DX9 state
-    IDirect3DStateBlock9* d3d9_state_block = nullptr;
-    if (bd->pd3dDevice->CreateStateBlock(D3DSBT_ALL, &d3d9_state_block) < 0)
-        return;
-    if (d3d9_state_block->Capture() < 0)
+    // Kept block, recaptured each frame. A reset kills it: InvalidateDeviceObjects drops it,
+    // and a failed Capture gets one rebuild.
+    if (bd->StateBlock && bd->StateBlock->Capture() < 0) { bd->StateBlock->Release(); bd->StateBlock = nullptr; }
+    if (!bd->StateBlock)
     {
-        d3d9_state_block->Release();
-        return;
+        if (bd->pd3dDevice->CreateStateBlock(D3DSBT_ALL, &bd->StateBlock) < 0)
+        {
+            bd->StateBlock = nullptr;
+            return;
+        }
+        if (bd->StateBlock->Capture() < 0)
+        {
+            bd->StateBlock->Release(); bd->StateBlock = nullptr;
+            return;
+        }
     }
+    IDirect3DStateBlock9* d3d9_state_block = bd->StateBlock;
 
     // Backup the DX9 transform (DX9 documentation suggests that it is included in the StateBlock but it doesn't appear to)
     D3DMATRIX last_world, last_view, last_projection;
@@ -195,14 +207,10 @@ void ImGui_ImplDX9_RenderDrawData(ImDrawData* draw_data)
     CUSTOMVERTEX* vtx_dst;
     ImDrawIdx* idx_dst;
     if (bd->pVB->Lock(0, (UINT)(draw_data->TotalVtxCount * sizeof(CUSTOMVERTEX)), (void**)&vtx_dst, D3DLOCK_DISCARD) < 0)
-    {
-        d3d9_state_block->Release();
         return;
-    }
     if (bd->pIB->Lock(0, (UINT)(draw_data->TotalIdxCount * sizeof(ImDrawIdx)), (void**)&idx_dst, D3DLOCK_DISCARD) < 0)
     {
         bd->pVB->Unlock();
-        d3d9_state_block->Release();
         return;
     }
 
@@ -289,7 +297,6 @@ void ImGui_ImplDX9_RenderDrawData(ImDrawData* draw_data)
 
     // Restore the DX9 state
     d3d9_state_block->Apply();
-    d3d9_state_block->Release();
 }
 
 bool ImGui_ImplDX9_Init(IDirect3DDevice9* device)
@@ -383,6 +390,13 @@ static bool ImGui_ImplDX9_CreateFontsTexture()
         ImGui::MemFree(pixels);
 #endif
 
+    // LOCAL: drop the RGBA copy (4096 wide atlas = tens of MB), the Alpha8 one makes it again on Reset.
+    if (io.Fonts->TexPixelsAlpha8 && io.Fonts->TexPixelsRGBA32)
+    {
+        ImGui::MemFree(io.Fonts->TexPixelsRGBA32);
+        io.Fonts->TexPixelsRGBA32 = nullptr;
+    }
+
     return true;
 }
 
@@ -403,6 +417,7 @@ void ImGui_ImplDX9_InvalidateDeviceObjects()
         return;
     if (bd->pVB) { bd->pVB->Release(); bd->pVB = nullptr; }
     if (bd->pIB) { bd->pIB->Release(); bd->pIB = nullptr; }
+    if (bd->StateBlock) { bd->StateBlock->Release(); bd->StateBlock = nullptr; }
     if (bd->FontTexture) { bd->FontTexture->Release(); bd->FontTexture = nullptr; ImGui::GetIO().Fonts->SetTexID(0); } // We copied bd->pFontTextureView to io.Fonts->TexID so let's clear that as well.
 }
 

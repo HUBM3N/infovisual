@@ -1,4 +1,4 @@
-// Gate test for bloom's numbers (src/features/fx_bloom_bright.hlsl, fx_bloom_blur.hlsl and the
+// Gate test for bloom's numbers (src/features/shaders/fx_bloom_bright.hlsl, fx_bloom_blur.hlsl and the
 // fxc output beside them). No device, no game: what it can check offline is the arithmetic, and
 // whether the compiled headers are still in step with the shaders they were built from.
 //
@@ -91,7 +91,7 @@ int main()
         // Off by a thousandth and six passes cost half a stop of exposure.
         CHECK(Near(sum, 1.0, 1e-6));
 
-        const std::string blur = Slurp((dir + "/fx_bloom_blur.hlsl").c_str());
+        const std::string blur = Slurp((dir + "/shaders/fx_bloom_blur.hlsl").c_str());
         const std::vector<double> f = Floats(blur);
         CHECK(Has(f, 0.2270270));
         CHECK(Has(f, 0.3162162));
@@ -107,7 +107,7 @@ int main()
     // ---- luma is a real luma in both shaders ----------------------------------------
     {
         CHECK(Near(0.2126 + 0.7152 + 0.0722, 1.0, 1e-9));
-        for (const char* name : { "/fx_bloom_bright.hlsl", "/fx_bloom_blur.hlsl" }) {
+        for (const char* name : { "/shaders/fx_bloom_bright.hlsl", "/shaders/fx_bloom_blur.hlsl" }) {
             const std::vector<double> f = Floats(Slurp((dir + name).c_str()));
             CHECK(Has(f, 0.2126));
             CHECK(Has(f, 0.7152));
@@ -121,8 +121,8 @@ int main()
     // rebuild fails right here instead of shipping stale bytecode nobody can see.
     {
         struct Pair { const char* hlsl; const char* header; } pairs[] = {
-            { "/fx_bloom_bright.hlsl", "/fx_bloom_bright.h" },
-            { "/fx_bloom_blur.hlsl",   "/fx_bloom_blur.h"   },
+            { "/shaders/fx_bloom_bright.hlsl", "/shaders/fx_bloom_bright.h" },
+            { "/shaders/fx_bloom_blur.hlsl",   "/shaders/fx_bloom_blur.h"   },
         };
         for (const Pair& p : pairs) {
             const std::string src = Slurp((dir + p.hlsl).c_str());
@@ -203,9 +203,9 @@ int main()
     // Both used to draw at Present, over the finished hud. They now run from Push2DView, the
     // last point before VGui_Paint. These pin the wiring that keeps them there.
     {
-        const std::string render = Slurp((dir + "/render.cpp").c_str());
-        const std::string sfx    = Slurp((dir + "/screenfx.cpp").c_str());
-        const std::string flip   = Slurp((dir + "/flipworld.cpp").c_str());
+        const std::string render = Slurp((dir + "/core/render.cpp").c_str());
+        const std::string sfx    = Slurp((dir + "/postfx/screenfx.cpp").c_str());
+        const std::string flip   = Slurp((dir + "/world/flipworld.cpp").c_str());
 
         // h_Present up to ImGui's NewFrame: the fallback only, never a direct draw
         const size_t p0 = render.find("HRESULT __stdcall h_Present(");

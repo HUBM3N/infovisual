@@ -1,11 +1,11 @@
-// Gate test for the CS:GO sniper scope port (src/features/scope_csgo.h). Expected numbers are worked
+// Gate test for the CS:GO sniper scope port (src/features/csgo/scope_csgo.h). Expected numbers are worked
 // from csgosrc2019 cs_hud_scope.cpp / weapon_csbase.cpp; texture sums come from PIL's DXT5 decoder
 // (scope_csgo_tex_gen.py output), an independent reference for ScCs_DecodeDxt5.
 // SAME FILE in SimpleVisual and fpsoverlay.
 // Build + run:  cmake --build build --config Release --target scopecsgo_test && build\Release\scopecsgo_test.exe
-#include "../src/features/scope_csgo.h"
-#include "../src/features/scope_csgo_tex.h"
-#include "../src/features/vm_csgo.h"
+#include "../src/features/csgo/scope_csgo.h"
+#include "../src/features/csgo/scope_csgo_tex.h"
+#include "../src/features/csgo/vm_csgo.h"
 #include <cstdio>
 #include <cstdlib>
 #include <vector>

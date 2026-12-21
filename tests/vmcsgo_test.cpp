@@ -1,7 +1,7 @@
-// Gate test for the CS:GO viewmodel port (src/features/vm_csgo.h). Expected numbers are worked
+// Gate test for the CS:GO viewmodel port (src/features/csgo/vm_csgo.h). Expected numbers are worked
 // by hand from csgosrc2019 weapon_csbase.cpp / predicted_viewmodel.cpp / baseplayer_shared.cpp.
 // Build + run:  cmake --build build --config Release --target vmcsgo_test && build\Release\vmcsgo_test.exe
-#include "../src/features/vm_csgo.h"
+#include "../src/features/csgo/vm_csgo.h"
 #include <cstdio>
 
 static int s_failed = 0, s_checks = 0;

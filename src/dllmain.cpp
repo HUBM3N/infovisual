@@ -5,16 +5,16 @@
 #define NANOSVGRAST_IMPLEMENTATION
 #include "common.h"
 #include "globals.h"
-#include "features/drawutils.h"
-#include "features/config.h"
-#include "features/watermark.h"
-#include "features/crosshair.h"
-#include "features/menu.h"
-#include "features/visuals.h"
-#include "features/misc.h"
-#include "features/names.h"
-#include "features/skins.h"
-#include "features/render.h"
+#include "features/core/drawutils.h"
+#include "features/core/config.h"
+#include "features/hud/watermark.h"
+#include "features/hud/crosshair.h"
+#include "features/menu/menu.h"
+#include "features/world/visuals.h"
+#include "features/misc/misc.h"
+#include "features/hud/names.h"
+#include "features/items/skins.h"
+#include "features/core/render.h"
 
 
 
@@ -113,7 +113,7 @@ IDirect3DSurface9* g_blurBBSurf  = nullptr;
 int                g_blurBBW     = 0;
 int                g_blurBBH     = 0;
 
-// ---- Bloom (features/bloom.cpp) ----------------------------
+// ---- Bloom (features/postfx/bloom.cpp) ----------------------------
 bool  g_bloomEnable    = false;
 float g_bloomIntensity = 0.6f;
 float g_bloomThreshold = 0.7f;
@@ -146,9 +146,9 @@ IDirect3DTexture9*     g_ccOutTex    = nullptr;  // output RT texture
 IDirect3DSurface9*     g_ccOutSurf   = nullptr;  // level 0 of g_ccOutTex
 
 // ---- Overlay image slots -----------------------------------
-OverlayImageSlot g_imgSlots[k_imgMaxSlots];
+std::vector<OverlayImageSlot> g_imgSlots;
 int g_imgSelectedSlot = 0;
-int g_imgDragSlot      = -1; // slot index being dragged, -1 = none
+int g_imgDragSlot      = -1; // id of the image being dragged, -1 = none
 
 bool g_enableImageOverlay = false;
 
@@ -156,7 +156,7 @@ bool g_enablePureBypass   = false;
 bool g_enableCheatsbypass = false;
 bool g_menuSnow           = false;
 
-// Screen effects (features/screenfx.cpp, ssao.cpp, dof.cpp). Defaults are coldtires' own.
+// Screen effects (features/postfx/screenfx.cpp, ssao.cpp, dof.cpp). Defaults are coldtires' own.
 
 bool  g_aoEnable      = false;
 float g_aoIntensity   = 1.6f;
@@ -185,7 +185,7 @@ bool  g_dofNearBlur      = true;
 bool  g_dofViewmodelSharp= true;
 bool  g_dofSmooth        = true;
 
-// Frame blending (features/frameblend.cpp). 8ms is a 1/125s shutter, which is about what a
+// Frame blending (features/postfx/frameblend.cpp). 8ms is a 1/125s shutter, which is about what a
 // camera shooting 60fps footage of a game runs at -- long enough to see, short enough that the
 // picture never stops being readable.
 bool  g_fbEnable     = false;
@@ -194,7 +194,7 @@ float g_fbAmount     = 1.f;
 bool  g_fbPlayers    = true;
 bool  g_fbViewmodel  = true;
 float g_fbVmAmount   = 1.f;
-int   g_fbSamples    = 24;
+int   g_fbSamples    = 32;
 float g_fbMaxStreak  = 0.06f;
 
 // ---- Web on surface ---------------------------------------------------------------
@@ -1086,6 +1086,7 @@ std::atomic<bool>  g_conn {false};
 char               g_phase[128]    = "init";
 std::atomic<DWORD> g_phaseThread   {0};
 std::atomic<int>   g_presentCount  {0};
+std::atomic<uint64_t> g_presentTicks{0};
 std::atomic<int>   g_fsnStage      {-1};
 
 void SetPhase(const char* p)
@@ -1143,6 +1144,7 @@ void DebugLog(const char* fmt, ...)
                             FILE_SHARE_READ | FILE_SHARE_WRITE,
                             nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         }
+        ~LogState() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); h = INVALID_HANDLE_VALUE; }   // F11 unload
     };
     static LogState s_log;
     if (s_log.h == INVALID_HANDLE_VALUE) return;

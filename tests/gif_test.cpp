@@ -1,7 +1,7 @@
-// Gate test for the GIF frame compositor (src/features/gifdecode.h).
+// Gate test for the GIF frame compositor (src/features/core/gifdecode.h).
 // Build + run:  cmake --build build --config Release --target gif_test && build\Release\gif_test.exe
 // The GIF is built in memory, so no file and no device are involved.
-#include "../src/features/gifdecode.h"
+#include "../src/features/core/gifdecode.h"
 #include <cstdio>
 #include <cstring>
 
