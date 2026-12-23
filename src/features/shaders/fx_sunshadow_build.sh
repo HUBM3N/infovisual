@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rebuilds fx_sunshadow.h (12 ps_3_0 passes) from fx_sunshadow.hlsl.
+# Rebuilds fx_sunshadow.h (13 ps_3_0 passes) from fx_sunshadow.hlsl.
 # Run from the project root (the dir holding src/):  bash src/features/shaders/fx_sunshadow_build.sh
 # FXC=... overrides the compiler; otherwise the newest Windows Kits fxc is used. Fails if any pass > 512 slots.
 set -euo pipefail
@@ -20,7 +20,7 @@ OUT="$TMP/sun.h"
 } > "$OUT"
 
 n=0
-for name in k_fxSunContact k_fxSunCaster k_fxSunBlur k_fxSunComposite k_fxSunNormals k_fxSunSmooth k_fxSunBounce k_fxSunBounceBlur k_fxSunLight k_fxSunNormalDown k_fxSunNormalWide k_fxSunNormalTrue; do
+for name in k_fxSunContact k_fxSunCaster k_fxSunBlur k_fxSunComposite k_fxSunNormals k_fxSunSmooth k_fxSunBounce k_fxSunBounceBlur k_fxSunLight k_fxSunNormalDown k_fxSunNormalWide k_fxSunNormalTrue k_fxSunBody; do
     "$FXC" //nologo //T ps_3_0 //E main //D PASS=$n //Fh "$TMP/v.h" //Fc "$TMP/v.asm" //Vn "$name" \
         "$DIR/fx_sunshadow.hlsl" >/dev/null || { echo "$name failed"; exit 1; }
     slots=$(grep -o "approximately [0-9]*" "$TMP/v.asm" | grep -o "[0-9]*")

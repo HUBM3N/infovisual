@@ -14,6 +14,7 @@
 #include "features/items/skins.h"
 #include "features/postfx/screenfx.h"
 #include "features/world/mcsky.h"
+#include "features/world/skyfile.h"
 #include "render.h"
 #include "features/hud/scoreboard_hook.h"
 #include "features/hud/netgraph.h"
@@ -978,6 +979,7 @@ static void MainThread(HMODULE hMod) {
     probe("hooks_drained");
     FlipWorld_Unload();   // flip world's owner token must not outlive this DLL
 
+    SkyFile_Stop();       // its reader thread
     Jobs::Stop();
     Font_DropPending();   // a font atlas a worker finished but Present never swapped in
     probe("jobs_stopped");

@@ -4,6 +4,7 @@
 #include "features/items/hats.h"    // the hat changer's own hats: never hidden, their bodygroups
 #include "features/items/skins.h"   // Skins_HeldWeaponTurnsToGold -- the gold statue in h_CreateTFRagdoll
 #include "critcolor.h"
+#include "sun_remove.h"
 #include "features/postfx/res_spoof.h"   // ResSpoof_Aspect -- r_aspectratio hold
 #include "features/postfx/screenfx.h"   // ScreenFx_LevelShutdown -- mat_queue_mode released before a load
 #include "features/web/websurface.h"  // Web_LevelShutdown -- the placed screen dies with the map
@@ -180,6 +181,77 @@ void Sky_Tick()
     Modulate_Resync();
 }
 
+// Remove sun: env_sun's two glow overlays switched off (sun_remove.h). The entity turns them back on
+// in OnDataChanged, so hold it each frame. Sun painted into the sky texture itself = not this.
+static int  s_sunIdx[4];
+static int  s_sunCount  = 0;
+static bool s_sunHeld   = false;   // an overlay may be off because of us
+static int  s_offSunClr = 0, s_offSunDir = 0, s_offSunOn = 0;
+
+// Entity i if it is an env_sun. Networkable slot 2 = GetClientClass, same walk as FindPlayerResource.
+__declspec(noinline) static uint8_t* Sun_EntAt(int i)
+{
+    __try {
+        using GetNet_t   = void*(__fastcall*)(void*, int);
+        using GetClass_t = ClientClass*(__fastcall*)(void*);
+        void* net = ((GetNet_t)(*(void***)g_entityList)[0])(g_entityList, i);
+        if (!net || !FSN_VtableSane(net)) return nullptr;
+        ClientClass* cc = ((GetClass_t)(*(void***)net)[2])(net);
+        if (!cc || !cc->m_pNetworkName || strcmp(cc->m_pNetworkName, "CSun") != 0) return nullptr;
+        return static_cast<uint8_t*>(GetClientEntity(i));
+    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    return nullptr;
+}
+
+// 1 written, 0 layout gate said no, -1 no sun in that slot
+__declspec(noinline) static int Sun_Write(int i, bool hide)
+{
+    uint8_t* ent = Sun_EntAt(i);
+    if (!ent) return -1;
+    __try { return sunrm::SetDrawn(ent, s_offSunClr, s_offSunDir, !hide && ent[s_offSunOn]) ? 1 : 0; }   // m_bOn: map can have it off
+    __except(EXCEPTION_EXECUTE_HANDLER) {}
+    return 0;
+}
+
+void Sun_Tick()
+{
+    const bool hide = g_skyNoSun && !g_eject;
+    if (!hide && !s_sunHeld) return;
+    if (!g_entityList) return;
+
+    if (!s_offSunClr) {
+        RecvTable* t = FindNetworkTable("DT_Sun");
+        if (!t) return;                              // tables not up yet
+        s_offSunClr = FindPropOffset(t, "m_clrOverlay");
+        s_offSunDir = FindPropOffset(t, "m_vDirection");
+        s_offSunOn  = FindPropOffset(t, "m_bOn");
+        DebugLog("nosun: m_clrOverlay=%d m_vDirection=%d m_bOn=%d", s_offSunClr, s_offSunDir, s_offSunOn);
+    }
+    if (s_offSunClr < 2 * sunrm::k_ovSize || s_offSunDir <= 0 || s_offSunOn <= 0) return;
+
+    // env_sun arrives with the first full update, some time after the map starts: poll for it.
+    static DWORD s_scanAt = 0;
+    const DWORD  now = GetTickCount();
+    if (hide && now - s_scanAt >= 250) {
+        s_scanAt   = now;
+        s_sunCount = 0;
+        const int top = GetHighestEntityIndex();
+        for (int i = 1; i <= top && s_sunCount < 4; ++i)
+            if (Sun_EntAt(i)) s_sunIdx[s_sunCount++] = i;
+    }
+
+    static int s_logged = -1;                        // last result logged: says once if the gate refuses
+    for (int k = 0; k < s_sunCount; ++k) {
+        const int r = Sun_Write(s_sunIdx[k], hide);
+        if (r >= 0 && r != s_logged) {
+            s_logged = r;
+            DebugLog(r ? "nosun: env_sun ent %d, overlays held off" : "nosun: env_sun ent %d layout not as expected -- left alone", s_sunIdx[k]);
+        }
+    }
+    s_sunHeld = hide;
+    if (!hide) s_sunCount = 0;
+}
+
 // IBaseClientDLL slot 6 LevelInitPostEntity, 7 LevelShutdown (sdk cdll_int.h order; 8 GetAllClasses
 // in netvars.cpp). Both bump g_matEpoch -> FSN + every per-map cache key off it.
 LevelFn_t o_LevelInitPostEntity = nullptr;
@@ -190,9 +262,9 @@ static DWORD s_levelLoadStartMs = 0;
 
 void __fastcall h_LevelShutdown(void* rcx)
 {
+    g_matEpoch.fetch_add(1);         // eject too: grass colours must not be put back into the next map's memory
     if (!g_eject) {
         ++g_miscHookDepth;
-        g_matEpoch.fetch_add(1);
         CritColor_Release();
         ResetMatCache(false);   // our refs go while the materials are still alive
         FlipWorld_LevelShutdown();   // hand cl_flipviewmodels back before a quit writes config.cfg
@@ -465,7 +537,7 @@ void UpdateFPS() {
 }
 
 // Chams. s_vmMat[0] unused (Original), [1..7] = chams mats.
-static void* s_vmMat[8]         = {};
+static void* s_vmMat[9]         = {};   // [8] = iv_vm/light, not a chams look: see k_vmVmts
 static bool  s_vmMatFilesWritten = false;
 
 // Glow pass mat: UnlitGeneric $additive 1, separate from s_vmMat.
@@ -531,8 +603,17 @@ static const struct { const char* name; const char* vmt; } k_vmVmts[] = {
 			"\n\t$color2 \"[0 0 0]\""
 			"\n\t$additive \"1\""
 			"\n}",
-    }};
-static_assert(sizeof(k_vmVmts)/sizeof(k_vmVmts[0]) == 7, "k_vmVmts must have 7 entries for matTypes 1..7");
+    },
+    // not a chams look: what a model is drawn with a second time to read off the light the game gave it.
+    // $color2 99 / 255 = 1 / 8.0166 of white in linear light (fx_maplight.hlsl THING_GAIN): light up to 8 fits a byte
+    { "iv_vm/light",
+        "\"VertexLitGeneric\""
+			"\n{"
+			"\n\t$basetexture \"white\""
+			"\n\t$color2 \"[0.388235 0.388235 0.388235]\""
+			"\n}" },
+};
+static_assert(sizeof(k_vmVmts)/sizeof(k_vmVmts[0]) == 8, "k_vmVmts must have 8 entries: matTypes 1..7 + the light probe");
 
 
 // Player VMTs = vm VMTs + $model 1: renderer needs bone-weight vertex data for
@@ -621,7 +702,7 @@ static void VmWriteMatFiles()
         sprintf_s(tmp, "%s\\tf\\materials\\iv_vm", cwd);                      _mkdir(tmp);
     }
 
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 8; ++i) {
         const char* slash = strrchr(k_vmVmts[i].name, '/');
         const char* base  = slash ? slash + 1 : k_vmVmts[i].name;
         char path[MAX_PATH];
@@ -636,7 +717,7 @@ static void VmWriteMatFiles()
 void VmResetMatCache()
 {
     // drop refs taken in VmGetMat; VMT files stay on disk
-    for (int i = 1; i < 8; ++i) {
+    for (int i = 1; i < 9; ++i) {
         if (s_vmMat[i]) {
             __try {
                 if (!MatIsError(s_vmMat[i])) {
@@ -793,7 +874,7 @@ __declspec(noinline) static void VmRestoreColor(const VmColorState_t& s)
 void* VmGetMat(int type)
 {
     if (type <= 0) return nullptr;
-    if (type > 7)  type = 1;
+    if (type > 8)  type = 1;
 
     if (!g_matSystem) return nullptr;
     VmWriteMatFiles();
@@ -1571,6 +1652,7 @@ void EjectRestore_Service()
 
     if (st == 1) {
         Sky_Restore();
+        Sun_Tick();            // g_eject set: sun overlays back on
         CritColor_Release();
         FlipWorld_Release();   // cl_flipviewmodels goes back through SetValue: this thread only
         // No map = no live world materials and no precip entity; nothing to do.
@@ -1720,12 +1802,18 @@ bool  g_weaponHooksInstalled  = false;
 // True during chams draw -- prevents TF2's ForcedMaterialOverride from resetting our override.
 bool g_vmIsRendering    = false;
 
+// What the GAME has forced right now (uber, a gold or ice statue, an item's team look): its draws of a model's attached
+// parts run under it, and a draw of ours that forces its own material and lets go again would leave the rest of that
+// model without it. DrawThingLight keeps out while one is set.
+static void* g_gameForcedMat = nullptr;
+
 void __fastcall h_ForcedMatOverride(void* rcx, void* pMat, int nType)
 {
     // Block TF2's ForcedMaterialOverride only while CHAMS are rendering.
     if (g_vmIsRendering) {
         return;
     }
+    g_gameForcedMat = pMat;
     if (o_ForcedMatOverride) o_ForcedMatOverride(rcx, pMat, nType);
 }
 
@@ -2917,9 +3005,9 @@ static void DrawModelExecuteMain(void* rcx, const void* pState, const void* pInf
 // Is this draw a first person model: the transparent viewmodel's rule (arms / v_ models always, a weapon model only
 // as the in-hand attachment, entity index -1), and only while the engine is in DrawViewModels: a loadout panel draws
 // the same models under other matrices.
-__declspec(noinline) static bool GunNormalsWanted(const void* pInfo)
+__declspec(noinline) static bool IsGunDraw(const void* pInfo)
 {
-    if (!g_inDrawViewModels || !g_rtsEnable || !g_rtsGun || !g_rtsLight || !g_rtsGunTrue || !pInfo || !g_modelInfo || !g_modelRender || !g_studioRender) return false;
+    if (!pInfo || !g_modelInfo) return false;
     const auto* info = static_cast<const uint8_t*>(pInfo);
     const void* mdl = *reinterpret_cast<const void* const*>(info + 0x20);
     if (reinterpret_cast<uintptr_t>(mdl) < 0x10000) return false;
@@ -2928,6 +3016,10 @@ __declspec(noinline) static bool GunNormalsWanted(const void* pInfo)
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     const ModelFacts& mf = ModelFactsFor(name);
     return mf.vmKind != 0 && (mf.vmKind == 1 || *reinterpret_cast<const int*>(info + 0x44) < 0);
+}
+static bool GunNormalsWanted(const void* pInfo)
+{
+    return g_inDrawViewModels && g_rtsEnable && g_rtsGun && g_rtsLight && g_rtsGunTrue && g_modelRender && g_studioRender && IsGunDraw(pInfo);
 }
 
 // The second draw: white vertex lit material, the engine's own lighting held off, an ambient cube that turns the
@@ -2963,12 +3055,146 @@ __declspec(noinline) static void DrawGunNormals(void* rcx, const void* pState, c
     SunShadow_GunNormalsEnd();
 }
 
+// ---- The viewmodel's light ("Viewmodel in the new light"). The game lights it from its light cache: the leaf's ambient
+// light, the lamps, the map's own sun. That stays, to the last number; only what we CHANGED is swapped in it (the sun
+// where it was moved or set anew, the room's light by the sliders), at the one moment it can be: when the engine hands
+// its ambient cube and its lights to the studio renderer for this very draw. So three detours on that renderer:
+// CStudioRenderContext 16 / 17 = SetAmbientLightColors (Vector / Vector4D), 18 = SetLocalLights (88 bytes a light, 4 at
+// most; tools/check_vtables.py pins all three). Armed only while a viewmodel part is drawn, else they pass through.
+// (First try lit the gun from our own measure of the room alone: near black in rooms the game lights well, 2026-12-22.)
+using SetAmbient_t     = void(__fastcall*)(void*, const float*);
+using SetLocalLights_t = void(__fastcall*)(void*, int, const void*);
+static SetAmbient_t     o_SetAmbient3 = nullptr, o_SetAmbient4 = nullptr;
+static SetLocalLights_t o_SetLocalLights = nullptr;
+static bool  s_gunAdjust = false;      // main thread: the engine is drawing a viewmodel part whose light we change
+static int   s_gunMost = 4;            // r_worldlights
+static float s_gunCubeE[6][3];         // the engine's own for this draw
+static bool  s_gunCubeSeen = false;
+alignas(8) static unsigned char s_gunLightsE[4][88];
+static int   s_gunLightsN = -1;        // -1 = not handed over yet
+static int   s_gunLog[3] = { -1, -1, -1 };   // for the one log line: lights before, after, cube seen
+
+// What the engine handed over so far, with the changes in, to the renderer. Whichever of the two comes second makes it whole.
+static void GunLightApply(void* rcx)
+{
+    float cube[6][3];
+    alignas(8) unsigned char l[4][88] = {};
+    memcpy(cube, s_gunCubeE, sizeof(cube));
+    const int n = s_gunLightsN > 0 ? s_gunLightsN : 0;
+    memcpy(l, s_gunLightsE, (size_t)n * 88);
+    const int n2 = SunShadow_GunAdjust(cube, l, n, s_gunMost, s_gunLightsN >= 0);
+    if (s_gunCubeSeen && o_SetAmbient3) o_SetAmbient3(rcx, &cube[0][0]);
+    if (s_gunLightsN >= 0 && o_SetLocalLights) o_SetLocalLights(rcx, n2, n2 ? (const void*)l : nullptr);
+    s_gunLog[0] = s_gunLightsN; s_gunLog[1] = n2; s_gunLog[2] = s_gunCubeSeen;
+}
+static void __fastcall h_SetAmbient3(void* rcx, const float* v)
+{
+    MiscHookGuard guard;
+    if (!s_gunAdjust || g_eject || !v) { o_SetAmbient3(rcx, v); return; }
+    memcpy(s_gunCubeE, v, sizeof(s_gunCubeE)); s_gunCubeSeen = true;
+    GunLightApply(rcx);
+}
+static void __fastcall h_SetAmbient4(void* rcx, const float* v)
+{
+    MiscHookGuard guard;
+    if (!s_gunAdjust || g_eject || !v) { o_SetAmbient4(rcx, v); return; }
+    for (int i = 0; i < 6; ++i) memcpy(s_gunCubeE[i], v + i * 4, 12);
+    s_gunCubeSeen = true;
+    GunLightApply(rcx);
+}
+static void __fastcall h_SetLocalLights(void* rcx, int n, const void* lights)
+{
+    MiscHookGuard guard;
+    if (!s_gunAdjust || g_eject) { o_SetLocalLights(rcx, n, lights); return; }
+    s_gunLightsN = lights ? std::clamp(n, 0, 4) : 0;
+    if (s_gunLightsN) memcpy(s_gunLightsE, lights, (size_t)s_gunLightsN * 88);
+    GunLightApply(rcx);
+}
+// The detours go in with the prop hooks (TryInstallPropHooks): the same interface.
+static void GunLightHooks(void** vtbl)
+{
+    if (o_SetLocalLights) return;
+    const bool a = MH_CreateHook(vtbl[16], (LPVOID)h_SetAmbient3, (LPVOID*)&o_SetAmbient3) == MH_OK && MH_EnableHook(vtbl[16]) == MH_OK;
+    const bool b = MH_CreateHook(vtbl[17], (LPVOID)h_SetAmbient4, (LPVOID*)&o_SetAmbient4) == MH_OK && MH_EnableHook(vtbl[17]) == MH_OK;
+    const bool c = MH_CreateHook(vtbl[18], (LPVOID)h_SetLocalLights, (LPVOID*)&o_SetLocalLights) == MH_OK && MH_EnableHook(vtbl[18]) == MH_OK;
+    DebugLog("viewmodel light hooks: ambient %d %d, lights %d", a, b, c);
+}
+__declspec(noinline) static bool GunAdjustBegin(const void* pInfo)
+{
+    if (!g_inDrawViewModels || !g_rtsGunRelight || !o_SetLocalLights || !o_SetAmbient3 || !IsGunDraw(pInfo) || !SunShadow_GunAdjustWanted()) return false;
+    // as many lights as the game itself hands a model: r_worldlights (0 in many configs = the cube alone)
+    static ConVar* s_cvLights = nullptr;
+    if (!s_cvLights && g_cvar) s_cvLights = g_cvar->FindVarWalk("r_worldlights");
+    s_gunMost = s_cvLights ? std::clamp((int)s_cvLights->GetFloat(), 0, 4) : 4;
+    s_gunCubeSeen = false; s_gunLightsN = -1;
+    s_gunAdjust = true;
+    return true;
+}
+__declspec(noinline) static void GunAdjustEnd()
+{
+    s_gunAdjust = false;
+    static bool logged = false;
+    if (!logged && s_gunLog[2] >= 0) {
+        logged = true;
+        DebugLog("^FX: sun shadows -- viewmodel light: the game's own with our changes in (cube %s, lights %d -> %d, r_worldlights %d)", s_gunLog[2] ? "seen" : "NOT seen", s_gunLog[0], s_gunLog[1], s_gunMost);
+    }
+}
+
+// ---- Things in the light the game gave them, read off instead of worked out (maplight.cpp PASS 5). While the sun or the
+// light sliders are off the map's own, every solid model of the main view is drawn a second time under iv_vm/light (a
+// plain grey VertexLitGeneric) into targets of ours: what comes out is the game's own light on it, baked vertex light
+// on a static prop, the light cache on a player. LDR only: under HDR the tone map scale lies on it.
+static bool g_propLightPass = false;   // main thread: the static props' second go is being drawn
+__declspec(noinline) static bool ThingLightLdr()
+{
+    static ConVar* cv = nullptr;
+    if (!cv && g_cvar) cv = g_cvar->FindVarWalk("mat_hdr_level");
+    return cv && cv->GetFloat() < 0.5f;
+}
+
+// Every other solid model of the main view (players, their hats and guns, moving props) a second time under the grey
+// material, for the light the game gave it (see g_propLightPass). Like the sun casters' draw: no flexes, no decals.
+__declspec(noinline) static void DrawThingLight(void* rcx, const void* pState, const void* pInfo, const void* pBones)
+{
+    const auto* info = static_cast<const uint8_t*>(pInfo);
+    if (!pState || !info || !g_modelRender) return;
+    const int ent = *reinterpret_cast<const int*>(info + 0x44);
+    if (Hats_SkipDraw(ent)) return;
+    if (g_noHats && g_modelInfo && !Hats_IsOurs(ent)) {
+        const void* mdl = *reinterpret_cast<const void* const*>(info + 0x20);
+        if (mdl && ModelFactsFor(VCall<const char*>(g_modelInfo, 3, mdl)).isHat) return;
+    }
+    if (g_gameForcedMat) return;       // drawn in a look of the game's own: no light of its own to read, and its override must stay
+    void* mat = VmGetMat(8);
+    if (!mat || !SunShadow_ThingLightBegin()) return;
+    alignas(8) uint8_t st[0x30];
+    memcpy(st, pState, sizeof(st));
+    *reinterpret_cast<void**>(st + 0x20) = nullptr;
+    *reinterpret_cast<int*>(st + 0x28) |= 0x04 | 0x20;
+    const VmColorState_t saved = VmSaveColor();
+    const bool was = g_vmIsRendering;
+    g_vmIsRendering = true;                                 // the game's own override calls stay out, nested hooks pass through
+    __try {
+        VmForceMat(g_modelRender, mat);
+        VmSetColor(1.f, 1.f, 1.f, 1.f);
+        o_DrawModelExecute(rcx, st, pInfo, pBones);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    VmForceMat(g_modelRender, nullptr);
+    g_vmIsRendering = was;
+    VmRestoreColor(saved);
+    SunShadow_ThingLightEnd();
+}
+
 void __fastcall h_DrawModelExecute(void* rcx, const void* pState, const void* pInfo, const void* pBones)
 {
     // asked before the draw: nested draws of our own (chams layers, glow) come through here too and are none of this
-    const bool normals = !g_sunShadowPass && !g_eject && t_vmDepth == 0 && !g_vmIsRendering && GunNormalsWanted(pInfo);
+    const bool top = !g_sunShadowPass && !g_eject && t_vmDepth == 0 && !g_vmIsRendering;
+    const bool normals = top && GunNormalsWanted(pInfo);
+    const bool adjust = top && GunAdjustBegin(pInfo);
     DrawModelExecuteMain(rcx, pState, pInfo, pBones);
+    if (adjust) GunAdjustEnd();
     if (normals) DrawGunNormals(rcx, pState, pInfo, pBones);
+    if (top && !g_inDrawViewModels && !g_propLightPass && ThingLightLdr()) DrawThingLight(rcx, pState, pInfo, pBones);
 }
 
 static void DrawModelExecuteMain(void* rcx, const void* pState, const void* pInfo, const void* pBones)
@@ -4409,6 +4635,7 @@ static DrawModelStaticProp_t       o_DrawModelStaticProp       = nullptr;
 
 static void __fastcall h_SetColorModulation(void* rcx, const float* pColor)
 {
+    if (g_propLightPass && !g_eject) { const float one[3] = { 1.f, 1.f, 1.f }; return o_SetColorModulation(rcx, one); }   // the light alone, no tint of the prop's
     if (!g_drawingProps || !g_enableModulate || g_eject)
         return o_SetColorModulation(rcx, pColor);
 
@@ -4449,6 +4676,11 @@ __declspec(noinline) static void PropChamDrawLayer_SEH(
 static void __fastcall h_DrawModelStaticProp(void* rcx, const void* pState, const void* modelToWorld, int flags)
 {
     if (g_eject) { o_DrawModelStaticProp(rcx, pState, modelToWorld, flags); return; }
+    if (g_propLightPass) {             // no chams layers here: the grey material, once
+        PropForceMat(rcx, VmGetMat(8));
+        o_DrawModelStaticProp(rcx, pState, modelToWorld, flags);
+        return;
+    }
     ++g_miscHookDepth;
     struct Dec { ~Dec() { --g_miscHookDepth; } } _dec;
 
@@ -4475,6 +4707,11 @@ static void __fastcall h_DrawModelStaticProp(void* rcx, const void* pState, cons
     PropForceMat(rcx, nullptr); // clear forced material so subsequent props render normally
 }
 
+__declspec(noinline) static void PropLightDraw_SEH(void* rcx, void** pProps, int count)
+{
+    __try { o_DrawStaticProps(rcx, pProps, count, false, false); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 static void __fastcall h_DrawStaticProps(void* rcx, void** pProps, int count, bool bShadowDepth, bool drawVCollide)
 {
     if (g_eject) { o_DrawStaticProps(rcx, pProps, count, bShadowDepth, drawVCollide); return; }
@@ -4483,6 +4720,20 @@ static void __fastcall h_DrawStaticProps(void* rcx, void** pProps, int count, bo
 
     g_drawingProps.store(true);
     o_DrawStaticProps(rcx, pProps, count, bShadowDepth, drawVCollide);
+    // the same batch again, into the targets that hold what the game lit it with
+    if (!bShadowDepth && count > 0 && pProps && g_studioRender && ThingLightLdr()) {
+        void* mat = VmGetMat(8);
+        if (mat && SunShadow_ThingLightBegin()) {
+            g_propLightPass = true;
+            PropForceMat(g_studioRender, mat);
+            PropLightDraw_SEH(rcx, pProps, count);
+            PropForceMat(g_studioRender, nullptr);
+            g_propLightPass = false;
+            SunShadow_ThingLightEnd();
+            static bool said = false;
+            if (!said) { said = true; DebugLog("^FX: map light -- static props drawn a second time for their light (%d in the first batch)", count); }
+        }
+    }
     g_drawingProps.store(false);
 }
 
@@ -4514,6 +4765,7 @@ void TryInstallPropHooks()
         o_SetAlphaModulation = (SetAlphaModulation_t)vtbl[28];
         if (MH_CreateHook(vtbl[30], (LPVOID)h_DrawModelStaticProp,      (LPVOID*)&o_DrawModelStaticProp)      == MH_OK) MH_EnableHook(vtbl[30]);
         DebugLog("prop hooks: slot27=%p slot28=%p slot30=%p", vtbl[27], vtbl[28], vtbl[30]);
+        GunLightHooks(vtbl);
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         DebugLog("prop hooks: SEH during vtable hook install");
         return;

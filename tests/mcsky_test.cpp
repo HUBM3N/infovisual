@@ -3,6 +3,7 @@
 // botox sky constants, CloudOffset wrap/drift.
 // Build + run: cmake --build build --config Release --target mcsky_test && build\Release\mcsky_test.exe
 #include "../src/features/world/mcsky_math.h"
+#include "../src/features/world/skyfile_math.h"
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -151,6 +152,35 @@ int main()
         float d = b[0] - a[0];
         if (d < 0.f) d += (float)k_wrap;   // crossed the wrap boundary
         CHECK(std::fabs(d - 0.6f) < 1e-3f);
+    }
+
+    // Sky from a file: ahead = the picture's middle, a turn right goes right in it, no jump behind, up = its top edge
+    {
+        using namespace skyfile;
+        CHECK(Resolve(Auto, 4096, 2048) == Panorama && Resolve(Auto, 1920, 1080) == Flat && Resolve(Auto, 1024, 1024) == Flat);
+        CHECK(Resolve(Flat, 4096, 2048) == Flat && Resolve(Panorama, 1920, 1080) == Panorama && Resolve(Auto, 0, 0) == Flat);
+        const auto at = [](float deg, float up, int lay, float span, float uv[2]) {
+            const float a = deg * k_pi / 180.f, e = up * k_pi / 180.f, d[3] = { std::cos(a) * std::cos(e), std::sin(a) * std::cos(e), std::sin(e) };
+            PlaceUv(d, lay, span, uv);
+        };
+        float a[2], b[2];
+        for (int lay : { Panorama, Flat }) {
+            const float span = FlatSpan(1920, 1080);
+            at(0.f, 0.f, lay, span, a);   CHECK(std::fabs(a[0] - 0.5f) < 1e-4f);
+            at(-10.f, 0.f, lay, span, b); CHECK(b[0] > a[0]);               // source yaw falls to the right
+            at(0.f, 90.f, lay, span, b);  CHECK(std::fabs(b[1]) < 1e-3f);
+            at(0.f, 10.f, lay, span, b);  CHECK(b[1] < a[1]);
+        }
+        at(179.9f, 5.f, Flat, 1.8f, a); at(-179.9f, 5.f, Flat, 1.8f, b); CHECK(std::fabs(a[0] - b[0]) < 0.01f);   // mirrored behind: no seam
+        at(89.9f, 5.f, Flat, 1.8f, a);  at(90.1f, 5.f, Flat, 1.8f, b);   CHECK(std::fabs(a[0] - b[0]) < 0.01f && a[0] < 0.01f);
+        for (int w : { 3440, 1920, 1000, 500 }) CHECK(FlatSpan(w, 1000) > k_pi * 0.5f);   // always reaches the horizon
+        for (int m = 0; m < 4; ++m) {   // white, black, grey of either range come out so
+            const Yuv y = YuvOf(m & 1, m & 2);
+            const float hi = m & 2 ? 1.f : 235.f / 255.f, lo = m & 2 ? 0.f : 16.f / 255.f;
+            CHECK(std::fabs((hi - y.off) * y.gain - 1.f) < 1e-3f && std::fabs((lo - y.off) * y.gain) < 1e-3f && y.rv > 1.f && y.bu > 1.f && y.gu < 0.f && y.gv < 0.f);
+        }
+        const Yuv y = YuvOf(false, false);
+        CHECK(std::fabs(y.rv - 1.7927f) < 2e-3f && std::fabs(y.gu + 0.2132f) < 2e-3f && std::fabs(y.gv + 0.5329f) < 2e-3f && std::fabs(y.bu - 2.1124f) < 2e-3f);
     }
 
     std::printf("%d/%d checks passed\n", s_checks - s_failed, s_checks);

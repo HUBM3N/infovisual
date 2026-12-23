@@ -1844,6 +1844,7 @@ void __fastcall h_FrameStageNotify(int stage)
 
     if (g_eject) {
         Hats_FrameStage(stage);                    // releases every hat + its backpack copy
+        Grass_Show(false);                         // the map's own colours back in the game's memory
         if (stage == 5) SkinsInv_Tick(false);      // gives patched items their own rows back
         o_FrameStageNotify(stage);
         // The killstreak color table is a write into the game's own data, so it has to go back
@@ -1874,6 +1875,7 @@ void __fastcall h_FrameStageNotify(int stage)
     // sweeping only after the original was in time for the picture and one call too late for the
     // sound: the Saxxy drew right and still opened a knife. Prediction is NOT inside
     // OnRenderStart, so nothing rewrites m_nSequence between here and the draw.
+    if (stage == 5) MapLight_FrameStart();   // before anything of this frame's world is drawn
     if (stage == 5 && g_enableSkins) { SweepViewmodelSequence(); RestampStreak("before think"); }
 
     // Before the original: its OnRenderStart runs ProcessOnDataChangedEvents, which delivers the
@@ -1926,6 +1928,7 @@ void __fastcall h_FrameStageNotify(int stage)
         if (IsInGame()) {
             BodyRules_Tick();
             NoHats_Tick();
+            Sun_Tick();
             if (g_enablePlChams && g_plChamsAttachments) RebuildAttachmentOwners();
         }
     }

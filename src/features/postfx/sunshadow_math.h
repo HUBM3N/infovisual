@@ -423,11 +423,11 @@ inline bool DispGrid(const SolidLumps& l, size_t d, std::vector<V>& pts, int& n,
     const size_t count = (size_t)(n + 1) * (n + 1);
     if (vertStart < 0 || (size_t)vertStart + count > nVerts) return false;
     const char* f = l.faces.data() + (size_t)face * 56;
-    uint16_t plane; uint8_t side; int firstEdge; int16_t numEdges;
-    memcpy(&plane, f, 2); side = (uint8_t)f[2]; memcpy(&firstEdge, f + 4, 4); memcpy(&numEdges, f + 8, 2);
+    uint16_t plane; int firstEdge; int16_t numEdges;
+    memcpy(&plane, f, 2); memcpy(&firstEdge, f + 4, 4); memcpy(&numEdges, f + 8, 2);
     if (numEdges != 4 || firstEdge < 0 || (size_t)firstEdge + 4 > nSurf || ((size_t)plane + 1) * 20 > l.planes.size()) return false;
     float pn[3]; memcpy(pn, l.planes.data() + (size_t)plane * 20, 12);
-    normal = V{ pn[0], pn[1], pn[2] } * (side ? -1.f : 1.f);
+    normal = V{ pn[0], pn[1], pn[2] };   // `side` does not turn it (vrad, engine)
     V c[4];
     int first = 0; float best = 1e30f;
     for (int k = 0; k < 4; ++k) {
@@ -515,23 +515,20 @@ inline int AddTerrain(const SolidLumps& l, Solids& out)
 // What stands in the map and is seen: solid or glass, of the world model (a door's brushes move, a trigger's are
 // nothing), with at least one drawn face (a clip wall, a sealing nodraw block shade nothing one can see) and no sky
 // face (the sky's box is a brush too). False = lumps not understood.
-inline bool ParseSolids(const SolidLumps& l, Solids& out)
+// Which brushes belong to a model (0 = the world, others: doors and such): every leaf under its head node. False = bad data.
+inline bool WorldBrushes(const SolidLumps& l, std::vector<uint8_t>& world, size_t model = 0)
 {
-    out = {};
-    const size_t nPlanes = l.planes.size() / 20, nBrushes = l.brushes.size() / 12, nSides = l.sides.size() / 8, nTex = l.texinfo.size() / 72;
-    const size_t nNodes = l.nodes.size() / 32, nLeafBrushes = l.leafBrushes.size() / 2;
+    const size_t nNodes = l.nodes.size() / 32, nLeafBrushes = l.leafBrushes.size() / 2, nBrushes = l.brushes.size() / 12;
     // leaf: 32 bytes, 56 in lump version 0 (ambient light cube inside). By the version, as a size of n * 224 fits both;
     // a size that does not fit it gets the other.
     size_t leaf = l.leafVersion == 0 ? 56 : 32;
     if (l.leafs.size() % leaf) leaf = 88 - leaf;
     const size_t nLeafs = l.leafs.size() % leaf ? 0 : l.leafs.size() / leaf;
-    if (!nPlanes || !nBrushes || !nSides || !nLeafs || l.models.size() < 48 || l.planes.size() % 20 || l.brushes.size() % 12 || l.sides.size() % 8) return false;
+    if (!nLeafs || l.models.size() / 48 <= model) return false;
     const auto i32 = [](const std::string& s, size_t at) { int v; memcpy(&v, s.data() + at, 4); return v; };
     const auto u16 = [](const std::string& s, size_t at) { uint16_t v; memcpy(&v, s.data() + at, 2); return v; };
-
-    // brushes of the world model: every leaf under its head node
-    std::vector<uint8_t> world(nBrushes, 0);
-    std::vector<int> todo{ i32(l.models, 36) };
+    world.assign(nBrushes, 0);
+    std::vector<int> todo{ i32(l.models, model * 48 + 36) };
     for (size_t guard = 0; !todo.empty() && guard < nNodes + nLeafs + 1; ++guard) {
         const int n = todo.back(); todo.pop_back();
         if (n >= 0) {
@@ -544,6 +541,19 @@ inline bool ParseSolids(const SolidLumps& l, Solids& out)
         const size_t first = u16(l.leafs, at * leaf + 24), count = u16(l.leafs, at * leaf + 26);
         for (size_t k = first; k < first + count && k < nLeafBrushes; ++k) { const size_t b = u16(l.leafBrushes, k * 2); if (b < nBrushes) world[b] = 1; }
     }
+    return true;
+}
+
+inline bool ParseSolids(const SolidLumps& l, Solids& out)
+{
+    out = {};
+    const size_t nPlanes = l.planes.size() / 20, nBrushes = l.brushes.size() / 12, nSides = l.sides.size() / 8, nTex = l.texinfo.size() / 72;
+    if (!nPlanes || !nBrushes || !nSides || l.planes.size() % 20 || l.brushes.size() % 12 || l.sides.size() % 8) return false;
+    const auto i32 = [](const std::string& s, size_t at) { int v; memcpy(&v, s.data() + at, 4); return v; };
+    const auto u16 = [](const std::string& s, size_t at) { uint16_t v; memcpy(&v, s.data() + at, 2); return v; };
+
+    std::vector<uint8_t> world;
+    if (!WorldBrushes(l, world)) return false;
 
     for (size_t b = 0; b < nBrushes; ++b) {
         const int first = i32(l.brushes, b * 12), count = i32(l.brushes, b * 12 + 4), contents = i32(l.brushes, b * 12 + 8);

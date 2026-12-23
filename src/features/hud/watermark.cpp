@@ -676,7 +676,9 @@ void FilePick_Start(int target)
         const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);   // shell dialog wants STA
         char buf[MAX_PATH] = {};
         OPENFILENAMEA ofn{}; ofn.lStructSize = sizeof(ofn);
-        ofn.lpstrFilter = "Images\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tga;*.dds\0All Files\0*.*\0";
+        ofn.lpstrFilter = s_pickTarget == FILEPICK_SKY
+            ? "Videos, GIFs and pictures\0*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm;*.gif;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.tif;*.tiff;*.tga;*.dds\0All Files\0*.*\0"
+            : "Images\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tga;*.dds\0All Files\0*.*\0";
         ofn.lpstrFile   = buf; ofn.nMaxFile = MAX_PATH;
         // NOCHANGEDIR: put the process CWD back afterwards (our VMT writers use GetGameDir,
         // but the game may rely on it). No owner window: owning the game window from this
@@ -703,6 +705,8 @@ void FilePick_Service()
     if (t == FILEPICK_LOGO) {
         strncpy_s(g_wmLogoImgPath, s_pickPath, _TRUNCATE);
         g_wmLogoImgNeedsLoad = true;
+    } else if (t == FILEPICK_SKY) {
+        strncpy_s(g_skyFilePath, s_pickPath, _TRUNCATE);   // SkyFile_Service sees the change
     } else if (t == FILEPICK_MEDIA_THUMB) {
         g_mpCustomThumbPath = s_pickPath;   // misc.cpp reloads on change, the menu re-syncs its buffer
     } else {

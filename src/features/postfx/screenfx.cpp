@@ -8,6 +8,7 @@
 #include "features/shaders/fx_probe.h"
 #include "features/shaders/fx_quad_vs.h"
 #include "features/world/mcsky.h"
+#include "maplight.h"     // MapLight_Owed
 
 // Depth source: own INTZ, filled by RESZ hack (amd/intel) or NvAPI StretchRectEx (nvidia, msaa ok).
 // Resolve ONLY at post slot pos. Measured msaa 8x: post slot min=0.911 live; EndScene 1.0 wiped;
@@ -107,7 +108,7 @@ static DWORD s_presentTid = 0;   // the render thread, learned in h_Present
 static bool FxWantDepth()
 {
     return g_rtsEnable || g_aoEnable || g_dofEnable || g_fbEnable || g_reflEnable || g_emphEnable || g_showDepthEnable ||
-           DepthFx_FogWanted() || DepthFx_WarpWanted();
+           DepthFx_FogWanted() || DepthFx_WarpWanted() || MapLight_Owed();   // a world drawn white must still get its light
 }
 
 static bool FxWantGunPass()
@@ -309,7 +310,7 @@ void ScreenFx_TrimIdle()
         if (s_ownDepth) { FxFreeDepth(); DebugLog("screenfx: every depth pass off -- targets freed"); }
         return;
     }
-    if (!g_rtsEnable)  SunShadow_Destroy();
+    if (!g_rtsEnable && !MapLight_Owed()) SunShadow_Destroy();
     if (!g_aoEnable)   Ssao_Destroy();
     if (!g_dofEnable)  Dof_Destroy();
     if (!g_reflEnable) Reflections_Destroy();
@@ -415,16 +416,16 @@ void ScreenFx_BindQuad(IDirect3DDevice9* dev)
 }
 
 // half-texel shift on POSITION (clip space), target's texel; without it frame creeps
-void ScreenFx_DrawQuad(IDirect3DDevice9* dev, int targetW, int targetH)
+void ScreenFx_DrawQuad(IDirect3DDevice9* dev, int targetW, int targetH, float z)
 {
     const float dx = (targetW > 0) ? 1.f / (float)targetW : 0.f;
     const float dy = (targetH > 0) ? 1.f / (float)targetH : 0.f;
 
     const FxQuadVert quad[4] = {
-        { -1.f - dx,  1.f + dy, 0.f, 1.f, 0.f, 0.f },
-        {  1.f - dx,  1.f + dy, 0.f, 1.f, 1.f, 0.f },
-        { -1.f - dx, -1.f + dy, 0.f, 1.f, 0.f, 1.f },
-        {  1.f - dx, -1.f + dy, 0.f, 1.f, 1.f, 1.f },
+        { -1.f - dx,  1.f + dy, z, 1.f, 0.f, 0.f },
+        {  1.f - dx,  1.f + dy, z, 1.f, 1.f, 0.f },
+        { -1.f - dx, -1.f + dy, z, 1.f, 0.f, 1.f },
+        {  1.f - dx, -1.f + dy, z, 1.f, 1.f, 1.f },
     };
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(FxQuadVert));
 }
@@ -671,6 +672,25 @@ static bool FxHealthStep(IDirect3DDevice9* dev, bool queued)
     return s_health == FxHealth::Live;
 }
 
+// The frame's depth at this moment, resolved ahead of the post slot's own. Null = not to be had.
+static IDirect3DTexture9* FxDepthNow(IDirect3DDevice9* dev)
+{
+    if (s_health != FxHealth::Live) return nullptr;
+    IDirect3DSurface9 *bb = nullptr, *ds = nullptr;
+    D3DSURFACE_DESC desc{};
+    const bool ok = SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && SUCCEEDED(bb->GetDesc(&desc)) && SUCCEEDED(dev->GetDepthStencilSurface(&ds)) && ds && FxEnsure(dev, desc);
+    if (ok) {
+        FxSavedState st{};
+        FxSave(dev, st);
+        if (s_useNvapi) FxResolveNvapi(dev, ds);
+        else            FxResolveResz(dev);
+        FxRestore(dev, st);
+    }
+    if (bb) bb->Release();
+    if (ds) ds->Release();
+    return ok ? ScreenFx_DepthTexture() : nullptr;
+}
+
 // Render thread, at post slot pos (direct or replayed by call queue).
 static void FxRunPasses(IDirect3DDevice9* dev, bool queued, int fbSlot)
 {
@@ -718,7 +738,10 @@ static void FxRunPasses(IDirect3DDevice9* dev, bool queued, int fbSlot)
         FxRestore(dev, st);
 
         FxViewSetup view{};
-        if (FxHealthStep(dev, queued) && ScreenFx_View(view))
+        const bool live = FxHealthStep(dev, queued);
+        if (!live && MapLight_Owed() && ScreenFx_View(view))   // probe says empty (a view of mostly sky does too), but this world may be white
+            SunShadow_Draw(dev, rt, desc, ScreenFx_DepthTexture(), view);
+        if (live && ScreenFx_View(view))
         {
             s_liveFrame = s_frame;   // gun pass rides this verdict, no second probe
 
@@ -728,7 +751,7 @@ static void FxRunPasses(IDirect3DDevice9* dev, bool queued, int fbSlot)
 
             // order: sun shadows (part of the surface: mirrors + AO see them) -> geometry (depth view, reflections, AO) -> air (fog) -> distort -> lens -> shutter.
             // Gun not drawn yet (FxViewmodelPass).
-            if (g_rtsEnable)          SunShadow_Draw(dev, rt, desc, depth, view);
+            if (g_rtsEnable || MapLight_Owed()) SunShadow_Draw(dev, rt, desc, depth, view);
             if (g_emphEnable || g_showDepthEnable) DepthFx_View(dev, rt, desc, depth, view);
             if (g_reflEnable)         Reflections_Draw(dev, rt, desc, depth, view);
             if (g_aoEnable)           Ssao_Draw(dev, rt, desc, depth, view);
@@ -842,6 +865,7 @@ static void __fastcall FxFn_CallPre(void*)
 {
     ++g_hookDepth;   // eject drains on it
     struct Dec { ~Dec() { --g_hookDepth; } } _dec;
+    SunShadow_LightWorld(g_d3dDev, &FxDepthNow);   // first: the guard compares with the finished frame
     Dof_CapturePre(g_d3dDev);
 }
 static void* s_fxFnPreVt[4] = { (void*)&FxFn_AddRef, (void*)&FxFn_Release, (void*)&FxFn_Dtor, (void*)&FxFn_CallPre };
@@ -904,34 +928,36 @@ inline constexpr size_t k_vsZNearVm = 96;  // zNearViewmodel
 inline constexpr size_t k_vsZFarVm  = 100;
 inline constexpr size_t k_vsAspect  = 108;   // m_flAspectRatio, check_vtables.py pins it
 
-static void FxReadViewSetup(const void* setup)
+struct FxSetup { float fov, zn, zf, fovVm, znVm, zfVm, asp; int w, h; float origin[3], angles[3]; };
+static bool FxParseSetup(const void* setup, FxSetup& o)
 {
     const uintptr_t p = reinterpret_cast<uintptr_t>(setup);
-    float fov = 0.f, zn = 0.f, zf = 0.f, fovVm = 0.f, znVm = 0.f, zfVm = 0.f, asp = 0.f;
-    int   w = 0, h = 0;
-    FxVec3 origin, angles;
     __try {
-        fov = *reinterpret_cast<const float*>(p + k_vsFov);
-        fovVm = *reinterpret_cast<const float*>(p + k_vsFovVm);
-        zn  = *reinterpret_cast<const float*>(p + k_vsZNear);
-        zf  = *reinterpret_cast<const float*>(p + k_vsZFar);
-        znVm = *reinterpret_cast<const float*>(p + k_vsZNearVm);
-        zfVm = *reinterpret_cast<const float*>(p + k_vsZFarVm);
-        asp  = *reinterpret_cast<const float*>(p + k_vsAspect);
-        w   = *reinterpret_cast<const int*>  (p + k_vsWidth);
-        h   = *reinterpret_cast<const int*>  (p + k_vsHeight);
-        const float* o = reinterpret_cast<const float*>(p + k_vsOrigin);
-        const float* a = reinterpret_cast<const float*>(p + k_vsAngles);
-        origin = FxVec3(o[0], o[1], o[2]);
-        angles = FxVec3(a[0], a[1], a[2]);
-    } __except(EXCEPTION_EXECUTE_HANDLER) { return; }
+        o.fov = *reinterpret_cast<const float*>(p + k_vsFov);
+        o.fovVm = *reinterpret_cast<const float*>(p + k_vsFovVm);
+        o.zn  = *reinterpret_cast<const float*>(p + k_vsZNear);
+        o.zf  = *reinterpret_cast<const float*>(p + k_vsZFar);
+        o.znVm = *reinterpret_cast<const float*>(p + k_vsZNearVm);
+        o.zfVm = *reinterpret_cast<const float*>(p + k_vsZFarVm);
+        o.asp  = *reinterpret_cast<const float*>(p + k_vsAspect);
+        o.w   = *reinterpret_cast<const int*>  (p + k_vsWidth);
+        o.h   = *reinterpret_cast<const int*>  (p + k_vsHeight);
+        memcpy(o.origin, reinterpret_cast<const float*>(p + k_vsOrigin), 12);
+        memcpy(o.angles, reinterpret_cast<const float*>(p + k_vsAngles), 12);
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 
     // out-of-range = offsets wrong
-    const bool sane = fov > 1.f && fov < 179.f &&
-                      zn  > 0.f && zn  < 64.f  &&
-                      zf  > zn  && zf  < 1.0e6f &&
-                      w   > 0   && h   > 0;
-    if (!sane) return;
+    return o.fov > 1.f && o.fov < 179.f && o.zn > 0.f && o.zn < 64.f && o.zf > o.zn && o.zf < 1.0e6f && o.w > 0 && o.h > 0;
+}
+
+static void FxReadViewSetup(const void* setup)
+{
+    FxSetup v{};
+    if (!FxParseSetup(setup, v)) return;
+    const float fov = v.fov, zn = v.zn, zf = v.zf, fovVm = v.fovVm, znVm = v.znVm, zfVm = v.zfVm;
+    float asp = v.asp;
+    const int w = v.w, h = v.h;
+    const FxVec3 origin(v.origin[0], v.origin[1], v.origin[2]), angles(v.angles[0], v.angles[1], v.angles[2]);
 
     // sub-views (water reflection, RT cameras) hit this slot smaller; main view = biggest
     if (w > s_maxSetupW) s_maxSetupW = w;
@@ -1091,19 +1117,26 @@ void ScreenFx_InstallViewmodelPass()
 // before translucents, VIEW_MAIN only (viewrender.cpp:4537). Same moment under any GPU, no RESZ needed.
 // The function queues its own CopyRenderTargetToTextureEx + validity flag; ours queues behind them.
 // Sig + identity: tools/check_vtables.py. One MinHook per address: nothing else hooks it.
+inline constexpr int k_slotGetViewSetup = 13;
 using UpdateFullScreenDepth_t = void(__fastcall*)();
 static UpdateFullScreenDepth_t o_UpdateFullScreenDepth = nullptr;
 
 void ScreenFx_OnOpaqueDone()
 {
-    if (g_eject || !g_dofEnable || g_dofParticleGuard <= 0.001f || !s_presentTid) return;
+    MapLight_OpaqueSeen();
+    if (!((g_dofEnable && g_dofParticleGuard > 0.001f && !g_eject) || MapLight_White()) || !s_presentTid) return;
 
     // buffered opaque dynamic meshes must reach d3d before the copy
     ScreenFx_FlushRenderContext();
 
+    // A world drawn white is lit here. The view: IViewRender::GetViewSetup (slot 13, check_vtables.py), what RenderView was called with
+    FxSetup v{};
+    if (MapLight_White() && g_viewRender && FxParseSetup(VCall<const void*>(g_viewRender, k_slotGetViewSetup), v))
+        SunShadow_Frame(v.origin, v.angles, v.fov, v.fovVm, rsp::ViewAspect(v.asp, (float)v.w, (float)v.h), v.zn, v.zf, v.w, v.h, true);
+
     // queue first, same rule as the post slot: the queue exists = we are not the render thread
     if (!s_cqRefused && FxQueueFunctor(&s_fxFunctorPre)) return;
-    if (GetCurrentThreadId() == s_presentTid) Dof_CapturePre(g_d3dDev);
+    if (GetCurrentThreadId() == s_presentTid) { SunShadow_LightWorld(g_d3dDev, &FxDepthNow); Dof_CapturePre(g_d3dDev); }
 }
 
 static void __fastcall h_UpdateFullScreenDepth()

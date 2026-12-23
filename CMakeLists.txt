@@ -41,12 +41,15 @@ add_library(tf2overlay SHARED
     src/features/postfx/bloom.cpp
     src/features/postfx/screenfx.cpp
     src/features/world/mcsky.cpp
+    src/features/world/skyfile.cpp
     src/features/postfx/ssao.cpp
     src/features/postfx/dof.cpp
     src/features/world/clipart.cpp
     src/features/postfx/depthfx.cpp
     src/features/postfx/reflections.cpp
     src/features/postfx/sunshadow.cpp
+    src/features/postfx/maplight.cpp
+    src/features/postfx/grasslight.cpp
     src/features/postfx/filters.cpp
     src/features/postfx/looks.cpp
     src/features/postfx/frameblend.cpp
@@ -101,6 +104,8 @@ target_link_libraries(tf2overlay PRIVATE
     windowsapp      # WinRT / SMTC media player API
     ole32           # WASAPI loopback (CoCreateInstance, CoInitializeEx)
     winhttp         # HTTPS lyrics fetch (LRCLib)
+    mfuuid          # Media Foundation ids (skyfile.cpp; its DLLs are loaded by name)
+    windowscodecs
     user32
     gdi32
     psapi
@@ -182,6 +187,9 @@ target_include_directories(skins_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
 # Gate test for the crit particle recolor (src/features/world/critcolor.h, header-only).
 add_executable(critcolor_test tests/critcolor_test.cpp)
+
+# Gate test for Remove sun (src/features/world/sun_remove.h, header-only).
+add_executable(sunremove_test tests/sunremove_test.cpp)
 
 # Gate test for the eject gate (src/features/core/unload.h): threads inside a DLL are seen, a freed DLL is writable.
 add_library(unload_testdll SHARED tests/unload_testdll.cpp)
@@ -275,11 +283,12 @@ add_executable(fx_harness tests/fx_harness.cpp
     ${CMAKE_SOURCE_DIR}/src/features/postfx/screenfx.cpp ${CMAKE_SOURCE_DIR}/src/features/postfx/ssao.cpp ${CMAKE_SOURCE_DIR}/src/features/postfx/dof.cpp
     ${CMAKE_SOURCE_DIR}/src/features/postfx/frameblend.cpp ${CMAKE_SOURCE_DIR}/src/features/postfx/depthfx.cpp ${CMAKE_SOURCE_DIR}/src/features/postfx/reflections.cpp
     ${CMAKE_SOURCE_DIR}/src/features/postfx/filters.cpp ${CMAKE_SOURCE_DIR}/src/features/postfx/looks.cpp ${CMAKE_SOURCE_DIR}/src/features/world/mcsky.cpp ${CMAKE_SOURCE_DIR}/src/features/world/clipart.cpp
-    ${CMAKE_SOURCE_DIR}/src/features/postfx/sunshadow.cpp)
-target_include_directories(fx_harness PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/include ${IMGUI_DIR} ${MH_DIR}
+    ${CMAKE_SOURCE_DIR}/src/features/world/skyfile.cpp ${GIFLIB_DIR}/dgif_lib.c ${GIFLIB_DIR}/gif_err.c ${GIFLIB_DIR}/gifalloc.c ${GIFLIB_DIR}/openbsd-reallocarray.c
+    ${CMAKE_SOURCE_DIR}/src/features/postfx/sunshadow.cpp ${CMAKE_SOURCE_DIR}/src/features/postfx/maplight.cpp ${CMAKE_SOURCE_DIR}/src/features/postfx/grasslight.cpp)
+target_include_directories(fx_harness PRIVATE ${GIFLIB_DIR} ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/include ${IMGUI_DIR} ${MH_DIR}
     "C:/Program Files (x86)/Microsoft DirectX SDK (June 2010)/Include")
 target_link_directories(fx_harness PRIVATE "C:/Program Files (x86)/Microsoft DirectX SDK (June 2010)/Lib/x64")
-target_link_libraries(fx_harness PRIVATE d3d9 d3dx9 user32)
+target_link_libraries(fx_harness PRIVATE d3d9 d3dx9 user32 ole32 mfuuid windowscodecs)
 target_compile_definitions(fx_harness PRIVATE _WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 
 # Offline run of the whole menu (src/features/menu/menu.cpp) on the DLL's own objects: a PNG of every page, real clicks,

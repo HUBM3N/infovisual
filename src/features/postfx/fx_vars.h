@@ -12,6 +12,9 @@ inline float g_dofAspect     = 0.f;     // + = wide, - = tall
 inline bool  g_dofDebugNear  = false;   // draw the near bleed field
 inline float g_dofParticleGuard = 1.f;  // keep sparks / trails / flashes sharp (needs the pre-translucent copy)
 
+// engine sun sprite (env_sun) off (visuals.cpp Sun_Tick)
+inline bool  g_skyNoSun      = false;
+
 // minecraft sky + clouds behind the engine's 2D sky (mcsky.cpp)
 inline bool  g_mcSkyEnable   = false;
 
@@ -23,6 +26,11 @@ inline float g_shSkySpeed      = 1.f;
 inline float g_shSkyYaw        = 0.f;   // deg
 inline float g_shSkyTilt       = 0.f;
 inline int   g_shSkyQuality    = 0;     // 0 auto (heavy ones at half size), 1 full, 2 half
+
+// the user's own video / GIF / picture as the sky (skyfile.cpp), same draw point. Brightness, speed, turn, tilt: the shader skies'
+inline bool  g_skyFileEnable = false;
+inline char  g_skyFilePath[260] = {};
+inline int   g_skyFileLayout = 0;       // skyfile::Layout: auto, 360 panorama, flat picture
 
 // motion blur extras (frameblend.cpp)
 inline float g_fbObject = 0.f;          // player trail: history blend, x shutter
@@ -217,6 +225,20 @@ inline bool  g_rtsHideStock        = true;    // hold r_shadows 0 while ours dra
 inline float g_rtsIndoor           = 0.5f;    // no sun on the caster: weak wide shadow from overhead
 inline bool  g_rtsContact          = true;
 inline float g_rtsContactLength    = 24.f;
+inline float g_rtsBody             = 0.7f;    // shade a caster leaves on what stands next to it, in view or not
+// the map's own light replaced (maplight.cpp). 1 everywhere = as the map was lit
+inline bool  g_rtsMapLight         = true;
+inline float g_rtsMapBright        = 1.f;     // all of it
+inline float g_rtsSunBright        = 1.f;
+inline float g_rtsSunTint[3]       = { 1.f, 1.f, 1.f };   // times the map's own colour, all three
+inline bool  g_rtsSunWhite         = false;   // the sun without the map's own colour: white, or just the tint
+inline float g_rtsSkyBright        = 1.f;
+inline float g_rtsSkyTint[3]       = { 1.f, 1.f, 1.f };
+inline float g_rtsLampBright       = 1.f;
+inline float g_rtsLampTint[3]      = { 1.f, 1.f, 1.f };
+inline float g_rtsMapBounce        = 1.f;
+inline float g_rtsMapMin           = 0.f;     // light in the darkest corner
+inline int   g_rtsMapSunSize       = 1;       // sun depth map 2048 << n
 inline bool  g_rtsGun              = true;    // viewmodel: shades itself, catches caster shadows
 inline bool  g_rtsSunManual        = false;   // off = light_environment of the map
 inline float g_rtsSunPitch         = 50.f;    // height over the horizon
@@ -228,13 +250,15 @@ inline float g_rtsHighlight        = 0.6f;
 inline float g_rtsBounce           = 0.6f;
 inline float g_rtsCorners          = 0.5f;    // shade where little light gets in
 inline float g_rtsGunLight         = 0.8f;    // viewmodel takes on the light of the place around it
-// Tuned, not in the menu or the config (2026-12-21: each was a slider nobody needed, and a saved odd value stuck):
+// menu: Fine tuning (saved under new key names, old configs hold odd values)
 inline float g_rtsContactThickness = 8.f;     // how deep a surface counts as solid behind its front
 inline float g_rtsBright           = 0.7f;    // contact only where the frame is bright: baked shade has no sun
 inline float g_rtsGunLength        = 8.f;     // reach of the gun's own shadows
 inline float g_rtsScale            = 1.f;     // mask size against the frame
 inline float g_rtsBlur             = 1.f;     // mask denoise width
 inline float g_rtsBounceLength     = 128.f;
+inline bool  g_rtsThingExact       = true;    // props and players under changed light: drawn a second time to read off the game's own light on them (exact), not worked out
+inline bool  g_rtsGunRelight       = true;    // the viewmodel lit by us (sun where OUR sun reaches, room light of the replaced map light), not by the game's light cache
 inline bool  g_rtsGunTrue          = true;    // viewmodel light off the model's own smooth normals (a second draw of it), not off the depth buffer
 inline float g_rtsEdge             = 0.25f;   // world light rays go on this far past the frame's rim (share of the frame), 0 = end there
 

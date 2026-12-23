@@ -1,5 +1,6 @@
 #include "screenfx.h"
 #include "sunshadow_math.h"
+#include "maplight.h"
 #include "fbmath.h"            // AngleVectors
 #include "features/world/flipworld.h"         // FlipWorld_Mirroring
 #include "features/shaders/fx_sunshadow.h"      // fx_sunshadow_build.sh from fx_sunshadow.hlsl
@@ -48,7 +49,7 @@ using namespace sunsh;
 
 constexpr int k_ring = 4, k_maxCasters = 24, k_maxParts = 24;
 
-struct CasterDraw { float rows[3][4]; float light[4]; float range, cap, strength, uvPerUnit, bias, feet, rect[4]; bool onScreen, onGun, sun; };   // feet = just over its lowest point, height off the eye   // light = to it (view space), tan(softness). sun = its light is the sun, not lamps
+struct CasterDraw { float rows[3][4]; float light[4]; float range, cap, strength, full, uvPerUnit, bias, feet, rect[4]; bool onScreen, onGun, sun; int kind; };   // strength = on the screen passes (one light wins a caster). full = on a world lit by maplight.cpp, which weighs it per pixel. kind: MapCaster's   // feet = just over its lowest point, height off the eye   // light = to it (view space), tan(softness). sun = its light is the sun, not lamps
 struct Frame {
     float sun[3], up[3], color[3], tanX, tanXVm, aspect, zNear, zFar, outdoor;   // up = the sky, view space. outdoor = sun around the eye
     float key[3], keyColor[3], keyAmt;   // the gun's light: the sun, or the lamps around the eye where it does not reach. to it (view space), how much arrives
@@ -63,6 +64,11 @@ struct Frame {
     float shade[3], sunKeep;             // the map's own shadow colour (MapShade), what a sunlit spot keeps with the sky shut out
     bool  mapShade;                      // shade holds one (the map has a sun + sky pair and the menu asks for it)
     bool  mirrored, casters;           // casters = that half ran, so stock shadows may go
+    bool  gunRelit;                    // the viewmodel was drawn in its own light with our changes in it (visuals.cpp): no gain on top
+    MapLightFrame map;                 // "Replace the map's lighting"
+    struct { float at[3], r, h, amount, rect[4]; } body[k_maxCasters];   // casters as upright capsules (view space foot, radius, height): the shade they leave on what stands next to them
+    int   bodies;
+    float eye[3], fade[2];               // where the eye is; caster shadows on the world fade out from here on, 1/range
     int   count, wantTiles, tileSize;  // tiles the render thread must have before the next frame uses them
     CasterDraw c[k_maxCasters];
 };
@@ -79,7 +85,7 @@ float HalfTan(float deg, float lo, float hi) { return std::tan(std::clamp(deg, l
 float SoftTan() { return HalfTan(g_rtsSoftness, 0.f, 20.f); }
 
 // ==== render thread: tiles ==================================================================
-enum Op { OpTile, OpEnd, OpGunBegin, OpGunEnd };
+enum Op { OpTile, OpEnd, OpGunBegin, OpGunEnd, OpPropsBegin, OpPropsEnd, OpThingsBegin, OpThingsEnd };
 struct TileFn { void** vfptr; unsigned userId; int slot, op, idx, size; };
 
 IDirect3DTexture9* s_tileTex[k_maxCasters] = {};
@@ -144,6 +150,10 @@ void RunFn(void* self)
     if (!dev) return;
     if (f.op == OpGunBegin) { GunNrmBegin(dev, f.idx); return; }
     if (f.op == OpGunEnd)   { GunNrmEnd(dev); return; }
+    if (f.op == OpPropsBegin) { MapLight_PropsBegin(dev); return; }
+    if (f.op == OpPropsEnd)   { MapLight_PropsEnd(dev); return; }
+    if (f.op == OpThingsBegin) { MapLight_ThingsBegin(dev, f.idx); return; }
+    if (f.op == OpThingsEnd)   { MapLight_ThingsEnd(dev); return; }
 
     if (s_keep.on && !s_tileFail && !StillOurs(dev)) {
         s_tileFail = true;
@@ -180,12 +190,12 @@ int   __fastcall Fn_One(void*) { return 1; }
 void* __fastcall Fn_Dtor(void* p, unsigned) { return p; }
 void  __fastcall Fn_Call(void* p) { RunFn(p); }
 void* s_fnVt[4] = { (void*)&Fn_One, (void*)&Fn_One, (void*)&Fn_Dtor, (void*)&Fn_Call };   // CFunctor, see screenfx.cpp
-TileFn s_fn[k_ring][k_maxCasters + 1];
+TileFn s_fn[k_ring][k_maxCasters + 3];
 
 // Main thread. False = went nowhere, engine draws after it would land on the frame.
 bool Exec(int slot, int op, int idx, int size)
 {
-    TileFn& f = s_fn[slot][op == OpEnd ? k_maxCasters : idx];
+    TileFn& f = s_fn[slot][op == OpEnd ? k_maxCasters : op == OpPropsBegin ? k_maxCasters + 1 : op == OpPropsEnd ? k_maxCasters + 2 : idx];
     f = { s_fnVt, 0, slot, op, idx, size };
     if (ScreenFx_QueueFunctor(&f)) return true;
     if (GetCurrentThreadId() != ScreenFx_PresentTid()) return false;
@@ -265,6 +275,7 @@ void LoadSun()
         if (!ParseLights((const uint8_t*)lights.data(), lights.size(), version, s_lights, sun, &sky) && !lights.empty())
             DebugLog("^FX: sun shadows -- light lump %d (version %d, %zu bytes) not understood, lamps off", lump, version, lights.size());
     }
+    MapLight_Level(level, ents, lights, version, s_lights, sun, sky);
     s_overcast = !s_lights.empty() && sun.power <= 0.f;
     s_sunPower = sun.power > 0.f ? sun.power : s_overcast ? 1.f : 2.f;   // 2 = what stock maps have, 1 = a grey sky against lamps
     s_mapSunColor = { 1.f, 0.93f, 0.82f };
@@ -312,7 +323,7 @@ bool Cloaked(void* ent)
     __except (EXCEPTION_EXECUTE_HANDLER) { return true; }
 }
 
-struct Caster { int ent; void* part[k_maxParts]; int parts; V mins, maxs; float score, fade; };
+struct Caster { int ent; void* part[k_maxParts]; int parts; V mins, maxs; float score, fade, foot[4]; bool near_; };   // foot = screen rect of the shade around it, near_ = that is in view
 
 void AddParts(Caster& c, void* r, int depth)
 {
@@ -371,14 +382,13 @@ float s_dt = 0.f;
 
 // How deep a caster's shadow reaches, eased: the rays that find the ground jump between a ledge and the floor under
 // it from one frame to the next, and the far half of the shadow blinked with them.
-float s_cap[2049];
-int   s_capFrame[2049];
-bool  s_capSun[2049];
+float s_cap[2][2049];         // [0] its sun shadow, [1] its lamp shadow
+int   s_capFrame[2][2049];
 
 void LampReset()
 {
     for (LampState& s : s_lamp) s.frame = -2;
-    for (int& fr : s_capFrame) fr = -2;
+    for (auto& kind : s_capFrame) for (int& fr : kind) fr = -2;
     s_eyeFrame = -2;   // a new level: what the eye knew of the old one does not ease in
 }
 
@@ -544,34 +554,17 @@ void SdfReset()
 // dropped without a word, and this level would never get its shape).
 void SdfLoad(const char* level)
 {
-    std::vector<unsigned char> head;
-    if (!Fx_ReadGameFile(level, head, 0, 1036) || head.size() < 1036 || memcmp(head.data(), "VBSP", 4)) return;
-    // planes, brushes, sides, texinfo, models, nodes, leafs, leaf brushes; then terrain: displacements, their points, faces, surfedges, edges, vertexes
-    static const int k_ids[14] = { 1, 18, 19, 6, 14, 5, 10, 17, 26, 33, 7, 13, 12, 3 };
-    auto raw = std::make_shared<std::array<std::vector<unsigned char>, 14>>();
-    int leafVersion = 1;
-    memcpy(&leafVersion, head.data() + 8 + 16 * 10 + 8, 4);
-    for (int i = 0; i < 14; ++i) {
-        int e[2];
-        memcpy(e, head.data() + 8 + 16 * k_ids[i], 8);
-        const bool there = e[0] > 0 && e[1] > 0 && e[1] <= (64 << 20);
-        if (i >= 8 && !there) continue;               // a map without terrain: an empty lump, read as "none"
-        if (!there || !Fx_ReadGameFile(level, (*raw)[i], e[0], e[1])) {
-            DebugLog("^FX: sun shadows -- lump %d not readable: no world shape, rays end at the frame's rim", k_ids[i]);
-            return;
-        }
+    int missing = -1;
+    const auto raw = MapLumps_Read(level, missing);
+    if (!raw) {
+        if (missing >= 0) DebugLog("^FX: sun shadows -- lump %d not readable: no world shape, rays end at the frame's rim", missing);
+        return;
     }
-    Jobs::Submit([raw, leafVersion, lv = s_sdfLevel] {
+    Jobs::Submit([raw, lv = s_sdfLevel] {
         auto s = std::make_shared<Solids>();
         try {
             SolidLumps l;
-            l.leafVersion = leafVersion;
-            std::string* const to[14] = { &l.planes, &l.brushes, &l.sides, &l.texinfo, &l.models, &l.nodes, &l.leafs, &l.leafBrushes,
-                                          &l.disps, &l.dispVerts, &l.faces, &l.surfEdges, &l.edges, &l.points };
-            for (int i = 0; i < 14; ++i) {
-                const std::vector<unsigned char>& r = (*raw)[i];
-                if (!Lzma::Unpack(r.data(), r.size(), *to[i])) to[i]->assign(r.begin(), r.end());
-            }
+            MapLumps_Unpack(*raw, l, nullptr);
             if (!ParseSolids(l, *s)) s->brushes.clear();    // empty = not understood: the main thread says so
         } catch (...) { s->brushes.clear(); }               // out of memory: the same
         std::lock_guard<std::mutex> g(s_sdfLock);
@@ -659,6 +652,16 @@ void EyeSun(const Cam& cam, V dir, float dt, bool wantGun, float& gun, float& ou
 }
 
 // Where the shadow lands: tile depth of the furthest first hit. Past it = under the floor.
+// The sun the GAME lights the gun with: the map's own, through the map's own gaps. Ours unless the sun was moved by hand.
+float s_eyeSunMap = 1.f;
+float EyeSunMap(const Cam& cam, float ours, float dt, bool wantGun)
+{
+    if (!g_rtsSunManual || !wantGun || Dot(SunDir(-std::clamp(g_rtsSunPitch, 5.f, 90.f), g_rtsSunYaw), s_mapSun) > 0.9998f) return s_eyeSunMap = ours;   // set by hand to where the map has it: the same sun, one measure
+    const V from = cam.org + cam.fwd * 8.f - cam.up * 4.f;
+    const float lit = (SeesSun(from, s_mapSun) + SeesSun(from + cam.fwd * 12.f, s_mapSun)) * 0.5f;
+    return s_eyeSunMap += (lit - s_eyeSunMap) * (1.f - std::exp(-8.f * dt));
+}
+
 float GroundDepth(const Tile& t, const Caster& c, float reach)
 {
     const V mid = (c.mins + c.maxs) * 0.5f, e = (c.maxs - c.mins) * 0.35f;
@@ -673,6 +676,7 @@ float GroundDepth(const Tile& t, const Caster& c, float reach)
 }
 
 std::vector<Caster> s_found;
+constexpr float k_bodyReach = 64.f;     // how far out a caster shades what stands next to it
 
 void FindCasters(const Cam& cam, V dir, float zNear)
 {
@@ -698,7 +702,11 @@ void FindCasters(const Cam& cam, V dir, float zNear)
         const Tile t = FrameCaster(c.mins, c.maxs, dir, 4.f);
         float rc[4];
         const bool gun = g_rtsGun && CoversPoint(t, cam.org, t.range + reach, 32.f);
-        if (!gun && !ShadowRect(t, cam, t.range + reach, zNear, rc)) continue;
+        // the shade at its foot is in view longer than the caster itself, or its sun shadow
+        const V grow{ k_bodyReach, k_bodyReach, k_bodyReach };
+        const Tile around = FrameCaster(c.mins - grow, c.maxs + grow, V{ 0.f, 0.f, -1.f }, 0.f);
+        c.near_ = ShadowRect(around, cam, around.range, zNear, c.foot);
+        if (!gun && !c.near_ && !ShadowRect(t, cam, t.range + reach, zNear, rc)) continue;
         c.score = radius / (std::max)(dist, 16.f);
         s_found.push_back(c);
     }
@@ -724,8 +732,19 @@ void DrawTiles(int slot, Frame& f, const Cam& cam, V sun, float zNear, int viewW
     const float indoorK = std::clamp(g_rtsIndoor, 0.f, 1.f);
     f.tileSize = 256 << std::clamp(g_rtsMapSize, 0, 2);
     while (f.tileSize > 64 && f.tileSize > (std::min)(viewW, viewH)) f.tileSize /= 2;
-    f.wantTiles = std::clamp(g_rtsMaxCasters, 1, k_maxCasters);
+    f.wantTiles = (std::min)(std::clamp(g_rtsMaxCasters, 1, k_maxCasters) * 2, k_maxCasters);   // a caster the sun and a lamp both reach has two
     FindCasters(cam, sun, zNear);
+    for (const Caster& c : s_found) {
+        if (!c.near_ || g_rtsBody <= 0.f) continue;
+        auto& b = f.body[f.bodies++];
+        const V foot = V{ (c.mins.x + c.maxs.x) * 0.5f, (c.mins.y + c.maxs.y) * 0.5f, c.mins.z } - cam.org;
+        b.at[0] = Dot(foot, cam.right); b.at[1] = Dot(foot, cam.up); b.at[2] = Dot(foot, cam.fwd);
+        // the box holds arms and gun too: a body fills about two thirds of its half width
+        b.h = c.maxs.z - c.mins.z;
+        b.r = std::clamp(((c.maxs.x - c.mins.x) + (c.maxs.y - c.mins.y)) * 0.25f * 0.66f, 2.f, 96.f);
+        b.amount = c.fade * std::clamp(g_rtsBody, 0.f, 1.f);
+        memcpy(b.rect, c.foot, sizeof(b.rect));
+    }
     void* rc = s_found.empty() ? nullptr : VCall<void*>(g_matSystem, 98);   // GetRenderContext, no ref (screenfx.cpp)
     if (!rc) return;
 
@@ -737,10 +756,16 @@ void DrawTiles(int slot, Frame& f, const Cam& cam, V sun, float zNear, int viewW
     int vp[4] = {};
     float blend = 1.f, color[3] = { 1.f, 1.f, 1.f };
     const float one[3] = { 1.f, 1.f, 1.f };
-    bool open = false;
+    bool open = false, full = false;
 
-    for (const Caster& c : s_found) {
-        if (f.count >= (ready & 0xff)) break;
+    // Two rounds: every caster's winning shadow first, by rank, as ever. Then the other one of those that have two, from
+    // the tiles that are left: a second shadow never costs a caster further down its only one.
+    struct Pick { float sunS, lampS, sunF, lampF, lampSoft; V lampDir; bool indoor; } picks[k_maxCasters];
+    for (int round = 0; round < 2 && !full; ++round)
+    for (size_t ci = 0; ci < s_found.size() && !full; ++ci) {
+        const Caster& c = s_found[ci];
+        Pick& pk = picks[ci];
+        if (!round) {
         const V mid = (c.mins + c.maxs) * 0.5f, up = { 0.f, 0.f, (c.maxs.z - c.mins.z) * 0.4f };
         const float lit = Lit(c.ent, mid, up, sun);
         // Whose light is stronger on this caster: the sun's or the lamps'. One shadow, from the winner; it fades out
@@ -759,31 +784,45 @@ void DrawTiles(int slot, Frame& f, const Cam& cam, V sun, float zNear, int viewW
             focus = (std::min)(focus * 1.25f, 1.f) * LampAmount(l.power);
         }
         const bool  indoor = share < 0.5f;
-        const float strength = (indoor ? (0.5f - share) * 2.f * indoorK * focus : (share - 0.5f) * 2.f * (f.overcast ? indoorK : 1.f)) * c.fade;
-        if (strength < 0.02f) continue;
-        const V     dir  = indoor ? lampDir : sun;
-        const float soft = indoor ? lampSoft : f.overcast ? k_indoorSoft : SoftTan();
+        // The screen passes: one shadow, the winner's. A world lit by maplight.cpp weighs every shadow per pixel by the
+        // light that really lands there (the sun's only in the sun, the lamps' only of the lamps' share), so there both
+        // are thrown in full wherever their light reaches the caster at all: half in a doorway = a sun shadow on the
+        // sunlit floor outside and a lamp shadow on the floor inside.
+        const bool  both = f.map.white && !f.overcast && !s_lights.empty();
+        const float sunS  = indoor ? 0.f : (share - 0.5f) * 2.f * (f.overcast ? indoorK : 1.f) * c.fade;
+        const float lampS = indoor ? (0.5f - share) * 2.f * indoorK * focus * c.fade : 0.f;
+        const float sunF  = both ? (std::min)(lit * 3.f, 1.f) * c.fade : sunS;
+        const float lampF = both ? indoorK * focus * c.fade : lampS;
+        pk = { sunS, lampS, sunF, lampF, lampSoft, lampDir, indoor };
+        }
+        const bool  lamp = pk.indoor == !round;                        // first round the winner's, second the other's
+        const float strength = lamp ? pk.lampS : pk.sunS, mapStrength = lamp ? pk.lampF : pk.sunF;
+        if ((std::max)(strength, f.map.white ? mapStrength : 0.f) < 0.02f) continue;
+        if (f.count >= (ready & 0xff)) { full = true; break; }
+        const V     dir  = lamp ? pk.lampDir : sun;
+        const float soft = lamp ? pk.lampSoft : f.overcast ? k_indoorSoft : SoftTan();
 
         Tile t = FrameCaster(c.mins, c.maxs, dir, 4.f);
-        float ground = GroundDepth(t, c, t.range + (indoor ? (std::min)(reach, 200.f) : reach));
+        float ground = GroundDepth(t, c, t.range + (lamp ? (std::min)(reach, 200.f) : reach));
         if (ground <= 0.f) continue;
-        if (s_capFrame[c.ent] == s_frameNo - 1 && s_capSun[c.ent] != indoor) ground = s_cap[c.ent] + (ground - s_cap[c.ent]) * s_ease;
-        s_cap[c.ent] = ground; s_capFrame[c.ent] = s_frameNo; s_capSun[c.ent] = !indoor;
+        if (s_capFrame[lamp][c.ent] == s_frameNo - 1) ground = s_cap[lamp][c.ent] + (ground - s_cap[lamp][c.ent]) * s_ease;
+        s_cap[lamp][c.ent] = ground; s_capFrame[lamp][c.ent] = s_frameNo;
 
         const float cap = ground + 24.f;
         t = FrameCaster(c.mins, c.maxs, dir, 4.f + (std::min)(soft * cap, t.half * 0.6f));   // room for the penumbra
         CasterDraw& d = f.c[f.count];
-        d.onGun    = g_rtsGun && CoversPoint(t, cam.org, cap, 32.f);
+        d.onGun    = strength >= 0.02f && g_rtsGun && CoversPoint(t, cam.org, cap, 32.f);
         d.onScreen = ShadowRect(t, cam, cap, zNear, d.rect);
         if (!d.onGun && !d.onScreen) continue;
         TileRows(t, cam, size, d.rows);
         ToView(cam, dir, d.light); d.light[3] = soft;
-        d.range = t.range; d.cap = cap; d.strength = strength; d.uvPerUnit = 0.5f / t.half; d.sun = !indoor && !f.overcast;
+        d.kind = lamp ? (s_lights.empty() ? 2 : 0) : f.overcast ? 2 : 1;
+        d.range = t.range; d.cap = cap; d.strength = strength; d.full = mapStrength; d.uvPerUnit = 0.5f / t.half; d.sun = d.kind == 1;
         d.bias = 0.4f + 3.f * t.half / (float)size;                    // 1.5 texels + rounding
         d.feet = c.mins.z + 3.f - cam.org.z;                           // the ground it stands on is not the caster
 
         ScreenFx_FlushRenderContext();                                 // buffered draws belong to the target before this one
-        if (!Exec(slot, OpTile, f.count, size)) break;
+        if (!Exec(slot, OpTile, f.count, size)) { full = true; break; }
         if (!open) {
             open = true;
             VCall<void>(rc, cGetViewport, &vp[0], &vp[1], &vp[2], &vp[3]);
@@ -816,7 +855,93 @@ void DrawTiles(int slot, Frame& f, const Cam& cam, V sun, float zNear, int viewW
     if (g_renderView) { VCall<void>(g_renderView, 4, blend); VCall<void>(g_renderView, 6, (const float*)&color[0]); }
 }
 
+// Faded out by distance = its draw does nothing; the sun does not care how far off the eye is
+unsigned char PropAlpha(void* r, int set)
+{
+    __try {
+        unsigned char* a = reinterpret_cast<unsigned char*>(r) + 0x34;   // CStaticProp renderable, check_vtables.py
+        const unsigned char was = *a;
+        if (set >= 0) *a = (unsigned char)set;
+        return was;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+// The map's props into its sun depth map, some each frame until all are in (maplight.cpp)
+void DrawSunProps(int slot)
+{
+    void* props[48];
+    MapSunView v{};
+    const int n = MapLight_NextProps(props, 48, v);
+    void* rc = n ? VCall<void*>(g_matSystem, 98) : nullptr;
+    if (!rc || !g_renderView) return;
+    float view[4][4], proj[4][4], color[3] = { 1.f, 1.f, 1.f };
+    const float one[3] = { 1.f, 1.f, 1.f };
+    ViewMatrix(v.tile, view); OrthoMatrix(v.tile, proj);
+    ScreenFx_FlushRenderContext();
+    const float blend = VCall<float>(g_renderView, 5);
+    VCall<void>(g_renderView, 7, &color[0]);
+    VCall<void>(rc, cMatrixMode, (int)mProjection); VCall<void>(rc, cPush); VCall<void>(rc, cLoad, (const void*)proj);
+    VCall<void>(rc, cMatrixMode, (int)mView);       VCall<void>(rc, cPush); VCall<void>(rc, cLoad, (const void*)view);
+    VCall<void>(rc, cMatrixMode, (int)mModel);
+    if (Exec(slot, OpPropsBegin, 0, 0)) {
+        g_sunShadowPass = true;
+        for (int i = 0; i < n; ++i) {
+            VCall<void>(g_renderView, 4, 1.f); VCall<void>(g_renderView, 6, &one[0]);
+            const unsigned char was = PropAlpha(props[i], 255);
+            VCall<int>(props[i], rDrawModel, 1);
+            PropAlpha(props[i], was);
+        }
+        g_sunShadowPass = false;
+        ScreenFx_FlushRenderContext();
+        Exec(slot, OpPropsEnd, 0, 0);
+    }
+    VCall<void>(rc, cMatrixMode, (int)mProjection); VCall<void>(rc, cPop);
+    VCall<void>(rc, cMatrixMode, (int)mView);       VCall<void>(rc, cPop);
+    VCall<void>(rc, cMatrixMode, (int)mModel);
+    VCall<void>(g_renderView, 4, blend); VCall<void>(g_renderView, 6, (const float*)&color[0]);
+}
+
 }   // namespace
+
+// ---- things in the game's own light: their second draw (visuals.cpp) happens while the engine draws the frame's solid
+// things, BEFORE that frame is put together here. So these functors have a store of their own, by the frame to come.
+namespace {
+constexpr int k_thingFns = 1024;       // two a batch of props, two a model part
+TileFn s_thingFn[k_ring][k_thingFns];
+int  s_thingFns = 0, s_thingFnFrame = -1;
+bool s_thingOpen = false;
+bool ExecThing(int op, int frameNo)
+{
+    TileFn& f = s_thingFn[frameNo % k_ring][s_thingFns];
+    f = { s_fnVt, 0, 0, op, frameNo, 0 };
+    if (!ScreenFx_QueueFunctor(&f)) {
+        if (GetCurrentThreadId() != ScreenFx_PresentTid()) return false;
+        RunFn(&f);
+    }
+    ++s_thingFns;
+    return true;
+}
+}
+
+bool SunShadow_ThingLightBegin()
+{
+    if (!g_rtsEnable || !g_rtsMapLight || g_eject || s_thingOpen || !MapLight_ThingsOpen()) return false;
+    const int no = s_frameNo + 1;      // the frame these draws belong to gets its number when the solid part is over
+    if (s_thingFnFrame != no) { s_thingFnFrame = no; s_thingFns = 0; }
+    if (s_thingFns + 2 > k_thingFns) return false;
+    ScreenFx_FlushRenderContext();     // the real draw is buffered: it belongs to the frame, not to our target
+    if (!ExecThing(OpThingsBegin, no)) return false;
+    s_thingOpen = true;
+    return true;
+}
+
+void SunShadow_ThingLightEnd()
+{
+    if (!s_thingOpen) return;
+    s_thingOpen = false;
+    ScreenFx_FlushRenderContext();
+    ExecThing(OpThingsEnd, s_thingFnFrame);
+}
 
 bool SunShadow_GunNormalsBegin()
 {
@@ -837,9 +962,17 @@ void SunShadow_GunNormalsEnd()
 
 void SunShadow_NormalCube(float cube[6][3]) { NormalCube(cube); }
 
-void SunShadow_Frame(const float origin[3], const float angles[3], float fov, float fovVm, float aspect, float zNear, float zFar, int w, int h)
+static bool s_early = false;           // this frame's half ran at the opaque moment already
+void SunShadow_Frame(const float origin[3], const float angles[3], float fov, float fovVm, float aspect, float zNear, float zFar, int w, int h, bool opaque)
 {
-    if (!g_rtsEnable || g_eject) return;
+    if (!opaque && s_early) {              // the post slot of a frame whose world is lit: only what may take its time is left
+        s_early = false;
+        if (s_last >= 0 && s_frames[s_last].map.on && ScreenFx_DepthLive()) DrawSunProps(s_last);
+        return;
+    }
+    s_early = false;
+    // (a frame whose world is white already gets its light, whatever was switched off since)
+    if (!MapLight_White() && (!g_rtsEnable || g_eject)) return;
     LoadSun();
     ++s_frameNo;
     static double s_clock = 0.0;
@@ -869,7 +1002,8 @@ void SunShadow_Frame(const float origin[3], const float angles[3], float fov, fl
     for (int i = 0; i < 3; ++i) { f.cam[i][0] = axes[i].x; f.cam[i][1] = axes[i].y; f.cam[i][2] = axes[i].z; }
     ToView(cam, dir, f.sun);
     ToView(cam, V{ 0.f, 0.f, -1.f }, f.up);
-    f.color[0] = s_mapSunColor.x; f.color[1] = s_mapSunColor.y; f.color[2] = s_mapSunColor.z;
+    const V sunColor = g_rtsSunWhite && g_rtsMapLight ? V{ 1.f, 1.f, 1.f } : s_mapSunColor;
+    f.color[0] = sunColor.x; f.color[1] = sunColor.y; f.color[2] = sunColor.z;
     memcpy(f.shade, s_mapShade, sizeof(f.shade)); f.sunKeep = s_sunKeep; f.mapShade = g_rtsMapShade && s_mapShadeOk;   // LoadSun writes them on this thread, the render thread reads the frame's copy
     f.zNear = zNear; f.zFar = zFar;
     f.tanX = cam.tanX; f.tanXVm = fovVm > 1.f && fovVm < 179.f ? HalfTan(fovVm, 1.f, 170.f) : cam.tanX; f.aspect = aspect;
@@ -882,29 +1016,69 @@ void SunShadow_Frame(const float origin[3], const float angles[3], float fov, fl
     if (g_rtsLight) SdfTick(cam, f);
 
     // The gun's key light: the sun where it reaches the eye, else the lamps around it.
-    V key = dir, keyColor = s_mapSunColor;
+    V key = dir, keyColor = sunColor;
     f.keyAmt = eyeSun;
     if (g_rtsGun && !s_lights.empty()) {
         const Lamp& l = LampAt(0, cam.org + cam.fwd * 12.f - cam.up * 4.f);
         const float sunE = s_sunPower * eyeSun, focus = (std::min)(Len(l.mean), 1.f);
         const float share = sunE + l.power > 1e-6f ? sunE / (sunE + l.power) : 1.f;
         if (focus > 1e-3f) key = Norm(dir * share + l.mean * ((1.f - share) / focus));
-        keyColor = s_mapSunColor * share + l.color * (1.f - share);
+        keyColor = sunColor * share + l.color * (1.f - share);
         f.keyAmt = eyeSun * share + focus * LampAmount(l.power) * 0.7f * (1.f - share);   // 0.7: a lamp never lights the gun like the sun does
     }
     ToView(cam, key, f.key);
     f.keyColor[0] = keyColor.x; f.keyColor[1] = keyColor.y; f.keyColor[2] = keyColor.z;
+
+    MapLight_Frame(cam, dir, eyeSun, EyeSunMap(cam, eyeSun, dt, g_rtsGun), dt, zNear, zFar, f.map);
+    f.map.frameNo = f.no;
+    f.eye[0] = cam.org.x; f.eye[1] = cam.org.y; f.eye[2] = cam.org.z;
+    f.fade[0] = (std::max)(g_rtsDistance, 100.f) * 1.25f * 0.7f; f.fade[1] = 1.f / (f.fade[0] / 0.7f * 0.3f);
 
     // depth proven live = our functors do run at this position, so tile switches will too
     if (g_rtsCasters && !s_tileFail && ScreenFx_DepthLive()) {
         DrawTiles(slot, f, cam, dir, zNear, w, h);
         f.casters = true;
     }
-    if (Exec(slot, OpEnd, 0, 0)) { s_last = slot; s_next = (slot + 1) % k_ring; }
+    if (Exec(slot, OpEnd, 0, 0)) { s_last = slot; s_next = (slot + 1) % k_ring; s_early = opaque; }
 }
 
 // Main thread, ViewDrawFade: Flip World has mirrored the world by now, the gun never is
-void SunShadow_SealGun() { if (s_last >= 0) s_frames[s_last].mirrored = FlipWorld_Mirroring(); }
+static int s_gunRelitNo = -1;          // Frame::no whose viewmodel was drawn in its own light with our changes in it
+void SunShadow_SealGun()
+{
+    if (s_last < 0) return;
+    s_frames[s_last].mirrored = FlipWorld_Mirroring();
+    s_frames[s_last].gunRelit = s_gunRelitNo == s_frames[s_last].no;
+}
+
+// Main thread, while the engine draws the viewmodel. Is there anything to change in its light this frame.
+bool SunShadow_GunAdjustWanted()
+{
+    if (!g_rtsEnable || !g_rtsGun || !g_rtsGunRelight || !g_rtsMapLight || g_eject || s_last < 0) return false;
+    const Frame& f = s_frames[s_last];
+    return f.no == s_frameNo && f.map.gunDelta.any;       // this frame's world is lit by us, and not as the map has it
+}
+
+// The engine's own light for the viewmodel (ambient cube, n lights of 88 bytes, 4 at most), changed in place. Returns the
+// number of lights after. known = the lights are the engine's real ones (false: the cube came first).
+int SunShadow_GunAdjust(float cube[6][3], unsigned char lights[4][88], int n, int maxLights, bool known)
+{
+    if (s_last < 0) return n;
+    const Frame& f = s_frames[s_last];
+    GunDelta d = f.map.gunDelta;
+    // Flip World shows the world mirrored and the gun as it is: the light must come from where the picture has it
+    if (FlipWorld_Mirroring()) {
+        const V right{ f.cam[0][0], f.cam[0][1], f.cam[0][2] }, a{ d.sunDir[0], d.sunDir[1], d.sunDir[2] }, m = a - right * (2.f * Dot(a, right));
+        d.sunDir[0] = m.x; d.sunDir[1] = m.y; d.sunDir[2] = m.z;
+    }
+    EngineLight l[4] = {};
+    n = std::clamp(n, 0, 4);
+    memcpy(l, lights, (size_t)n * sizeof(EngineLight));
+    n = AdjustGunLight(d, maxLights, cube, l, n, known);
+    memcpy(lights, l, sizeof(l));
+    s_gunRelitNo = f.no;
+    return n;
+}
 
 bool SunShadow_HidesStock()
 {
@@ -913,7 +1087,7 @@ bool SunShadow_HidesStock()
 }
 
 // ==== render thread: the screen passes ======================================================
-enum { psContact, psCaster, psBlur, psComposite, psNormals, psSmooth, psBounce, psBounceBlur, psLight, psNormalDown, psNormalWide, psNormalTrue, psMax };
+enum { psContact, psCaster, psBlur, psComposite, psNormals, psSmooth, psBounce, psBounceBlur, psLight, psNormalDown, psNormalWide, psNormalTrue, psBody, psMax };
 static IDirect3DPixelShader9* s_ps[psMax] = {};
 static bool s_psFailed = false, s_lightFailed = false;
 
@@ -1108,6 +1282,7 @@ void SunShadow_Destroy()
     s_volFail = false;
     if (s_sdfTex) { s_sdfTex->Release(); s_sdfTex = nullptr; }
     s_sdfFail = false;
+    MapLight_Destroy();
     s_gunSlot  = -1;      // s_drawSlot stays: a depth rebuild runs between End and this frame's draw
     s_psFailed = s_lightFailed = false;
     s_tileFail = false;   // new device state, or toggled off and on: worth another try
@@ -1116,10 +1291,10 @@ void SunShadow_Destroy()
 static bool Ready(IDirect3DDevice9* dev, const D3DSURFACE_DESC& desc)
 {
     static const BYTE* const k_src[psMax] = { k_fxSunContact, k_fxSunCaster, k_fxSunBlur, k_fxSunComposite, k_fxSunNormals,
-                                              k_fxSunSmooth, k_fxSunBounce, k_fxSunBounceBlur, k_fxSunLight, k_fxSunNormalDown, k_fxSunNormalWide, k_fxSunNormalTrue };
+                                              k_fxSunSmooth, k_fxSunBounce, k_fxSunBounceBlur, k_fxSunLight, k_fxSunNormalDown, k_fxSunNormalWide, k_fxSunNormalTrue, k_fxSunBody };
     static const size_t k_len[psMax] = { sizeof(k_fxSunContact), sizeof(k_fxSunCaster), sizeof(k_fxSunBlur), sizeof(k_fxSunComposite),
                                          sizeof(k_fxSunNormals), sizeof(k_fxSunSmooth), sizeof(k_fxSunBounce), sizeof(k_fxSunBounceBlur), sizeof(k_fxSunLight),
-                                         sizeof(k_fxSunNormalDown), sizeof(k_fxSunNormalWide), sizeof(k_fxSunNormalTrue) };
+                                         sizeof(k_fxSunNormalDown), sizeof(k_fxSunNormalWide), sizeof(k_fxSunNormalTrue), sizeof(k_fxSunBody) };
     for (int i = 0; i < psMax && !s_psFailed; ++i) {
         if (s_ps[i]) continue;
         std::vector<DWORD> code((k_len[i] + 3) / 4);
@@ -1178,7 +1353,7 @@ static bool Ready(IDirect3DDevice9* dev, const D3DSURFACE_DESC& desc)
 // Everything the passes touch, put back when it goes out of scope.
 struct StateGuard
 {
-    static constexpr int k_stages = 9, k_consts = 16, k_nrs = 15, k_nsamp = 7;
+    static constexpr int k_stages = 9, k_consts = 24, k_nrs = 15, k_nsamp = 7;
     static constexpr D3DRENDERSTATETYPE k_rs[k_nrs] = {
         D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_ALPHATESTENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND,
         D3DRS_BLENDOP, D3DRS_CULLMODE, D3DRS_SCISSORTESTENABLE, D3DRS_SRGBWRITEENABLE, D3DRS_COLORWRITEENABLE,
@@ -1268,6 +1443,45 @@ static bool CopyDown(IDirect3DDevice9* dev, IDirect3DSurface9* target, Target* s
     return true;
 }
 
+// The moment after the last solid thing: a world drawn white gets its light, on the bound target and its depth, before the
+// anti aliasing is resolved and before anything see-through.
+static int s_worldLit = -1;            // Frame::no that was lit
+void SunShadow_LightWorld(IDirect3DDevice9* dev, IDirect3DTexture9* (*depthNow)(IDirect3DDevice9*))
+{
+    if (!dev || s_drawSlot < 0 || GetTickCount() - s_slotAt > 500) return;
+    const Frame& f = s_frames[s_drawSlot];
+    if (!f.map.white || !f.map.on || s_worldLit == f.no) return;
+    IDirect3DSurface9 *rt = nullptr, *bb = nullptr;
+    D3DSURFACE_DESC d{};
+    const bool ours = SUCCEEDED(dev->GetRenderTarget(0, &rt)) && SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && rt == bb && SUCCEEDED(bb->GetDesc(&d));
+    if (ours && ScreenFx_QuadReady(dev)) {
+        IDirect3DTexture9* depth = f.map.things ? depthNow(dev) : nullptr;   // only models under changed settings ask for it
+        StateGuard g(dev, rt);
+        if (MapLight_Ready(dev, f.map, (int)d.Width, (int)d.Height)) {
+            dev->SetRenderTarget(0, rt); dev->SetDepthStencilSurface(g.ds); dev->SetViewport(&g.vp);
+            MapCaster c[k_maxCasters];
+            MapWorldPass p{ &f.map, c, 0, SoftTan(), std::clamp(std::clamp(g_rtsStrength, 0.f, 1.f) / 0.65f, 0.f, 1.f), f.fade[0], f.fade[1], depth, f.cam };
+            p.proj[0] = f.zNear; p.proj[1] = f.zFar; p.proj[2] = f.tanX; p.proj[3] = f.tanX / (std::max)(f.aspect, 0.01f);
+            memcpy(p.sunTo, f.sun, sizeof(p.sunTo));
+            for (int i = 0; i < f.count && !s_tileFail; ++i) {
+                const CasterDraw& o = f.c[i];
+                if (!o.onScreen || !s_tileTex[i] || o.full < 0.02f) continue;
+                MapCaster& m = c[p.count++];
+                const auto place = [&](const float* v, float* to) { for (int k = 0; k < 3; ++k) to[k] = v[0] * f.cam[0][k] + v[1] * f.cam[1][k] + v[2] * f.cam[2][k]; };   // view -> world
+                m.tile = s_tileTex[i];
+                for (int r = 0; r < 3; ++r) { place(o.rows[r], m.rows[r]); m.rows[r][3] = o.rows[r][3] - (m.rows[r][0] * f.eye[0] + m.rows[r][1] * f.eye[1] + m.rows[r][2] * f.eye[2]); }
+                place(o.light, m.light);
+                m.range = o.range; m.cap = o.cap; m.strength = o.full; m.texel = 1.f / (float)(std::max)(s_tileSize, 1); m.uvPerUnit = o.uvPerUnit; m.bias = o.bias; m.soft = o.light[3]; m.kind = o.kind;
+                m.rect = { (LONG)(o.rect[0] * d.Width), (LONG)(o.rect[1] * d.Height), (LONG)std::ceil(o.rect[2] * d.Width), (LONG)std::ceil(o.rect[3] * d.Height) };
+            }
+            MapLight_World(dev, p);
+            s_worldLit = f.no;
+        }
+    }
+    if (rt) rt->Release();
+    if (bb) bb->Release();
+}
+
 static void Passes(IDirect3DDevice9* dev, IDirect3DSurface9* target, const D3DSURFACE_DESC& desc,
                    IDirect3DTexture9* depth, const FxViewSetup& view, const Frame& f, int slot, bool gun)
 {
@@ -1282,7 +1496,12 @@ static void Passes(IDirect3DDevice9* dev, IDirect3DSurface9* target, const D3DSU
     const bool show = g_rtsDebug && !gun;      // mask view stays up with nothing to shade
     const bool light = g_rtsLight && !s_lightFailed && !g_rtsDebug;
     if (!gun) s_worldSmall = false;
-    if (!contact && !casters && !show && !light) return;
+    const bool relight = !gun && f.map.on && !show;
+    // the gun under a world we lit: its own gain, also with nothing to shade it (in our shade no ray is sent at all)
+    static const float k_one[3] = { 1.f, 1.f, 1.f };
+    const float* gunGain = f.gunRelit ? k_one : f.map.gun;   // drawn in our light already: nothing to make up for
+    const bool gain = gun && std::fabs(gunGain[0] - 1.f) + std::fabs(gunGain[1] - 1.f) + std::fabs(gunGain[2] - 1.f) > 0.01f;
+    if (!contact && !casters && !show && !light && !relight && !gain) return;
 
     const int quality = std::clamp(g_rtsRays, 0, 2);
     float bright = contact && !gun ? std::clamp(g_rtsBright, 0.f, 1.f) : 0.f;
@@ -1301,16 +1520,22 @@ static void Passes(IDirect3DDevice9* dev, IDirect3DSurface9* target, const D3DSU
     const float px = 1.f / (float)mw, py = 1.f / (float)mh;
     const float* sunTo = gun ? f.key : f.sun;
     const auto toSun = [&] { g.Const(2, sunTo[0] * side, sunTo[1], sunTo[2], gun ? (std::max)(SoftTan(), 0.04f) : SoftTan()); };
-    g.Const(0, gun ? view.zNearVm : f.zNear, gun ? view.zFarVm : f.zFar, tanX, tanY);
-    g.Const(1, 1.f / (float)s_w, 1.f / (float)s_h, (float)mw, 1.f / (fadeEnd - fadeStart));
-    toSun();
-    g.Const(3, fadeStart, fadeEnd, gun ? 10.f : 1.f, gun ? 1.f : f.outdoor);   // gun = raw depth 0..0.1 (viewrender.cpp:1109), world past it reads as sky
-    for (int i = 0; i < 3; ++i) g.Const(9 + i, f.vol[i][0], f.vol[i][1], f.vol[i][2], f.vol[i][3]);
-    g.Const(12, grid ? 1.f : 0.f, f.up[0], f.up[1], f.up[2]);
-    for (int i = 0; i < 3; ++i) g.Const(13 + i, f.sdf[i][0], f.sdf[i][1], f.sdf[i][2], f.sdf[i][3]);
-    dev->SetTexture(0, depth);
-    dev->SetTexture(7, grid ? s_volTex : nullptr);
-    dev->SetTexture(8, solid ? s_sdfTex : nullptr);
+    const auto base = [&] {                               // what every pass here reads
+        g.Const(0, gun ? view.zNearVm : f.zNear, gun ? view.zFarVm : f.zFar, tanX, tanY);
+        g.Const(1, 1.f / (float)s_w, 1.f / (float)s_h, (float)mw, 1.f / (fadeEnd - fadeStart));
+        toSun();
+        g.Const(3, fadeStart, fadeEnd, gun ? 10.f : 1.f, gun ? 1.f : f.outdoor);   // gun = raw depth 0..0.1 (viewrender.cpp:1109), world past it reads as sky
+        for (int i = 0; i < 3; ++i) g.Const(9 + i, f.vol[i][0], f.vol[i][1], f.vol[i][2], f.vol[i][3]);
+        g.Const(12, grid ? 1.f : 0.f, f.up[0], f.up[1], f.up[2]);
+        for (int i = 0; i < 3; ++i) g.Const(13 + i, f.sdf[i][0], f.sdf[i][1], f.sdf[i][2], f.sdf[i][3]);
+        dev->SetTexture(0, depth);
+        dev->SetTexture(7, grid ? s_volTex : nullptr);
+        dev->SetTexture(8, solid ? s_sdfTex : nullptr);
+        for (int u = 0; u < 7; ++u) g.Filter(u, u == 2 || u >= 5 ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+        dev->SetSamplerState(7, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP); dev->SetSamplerState(7, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP); dev->SetSamplerState(7, D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP);
+        g.Filter(7, D3DTEXF_LINEAR); g.Filter(8, D3DTEXF_LINEAR);
+    };
+    base();
 
     // ---- normals off the depth, one light smoothing: what the shadow passes weigh their blur with
     g.Quad(psNormals, s_nrm[0]);
@@ -1344,6 +1569,11 @@ static void Passes(IDirect3DDevice9* dev, IDirect3DSurface9* target, const D3DSU
     }
     dev->SetTexture(4, s_nrm[0].tex);
 
+    // ---- the map's own light: the world got it before anything see-through was drawn (SunShadow_LightWorld). Here: keep its
+    // resources ready, models and doors take their share further down
+    if (relight) { MapLight_Ready(dev, f.map, s_w, s_h); base(); dev->SetTexture(4, s_nrm[0].tex); }
+    const bool lit = relight && s_worldLit == f.no;
+
     // ---- mask: contact, then every caster inside its own screen rect
     g.To(s_mask[0].surf, mw, mh);
     dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFFFFFFFF, 1.f, 0);
@@ -1359,7 +1589,7 @@ static void Passes(IDirect3DDevice9* dev, IDirect3DSurface9* target, const D3DSU
         dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
         for (int i = 0; i < f.count; ++i) {
             const CasterDraw& c = f.c[i];
-            if (!wants(c) || !s_tileTex[i]) continue;
+            if (!wants(c) || !s_tileTex[i] || c.strength < 0.02f) continue;   // one thrown for the lit world alone
             RECT rc = { 0, 0, mw, mh };   // gun has its own fov: whole frame, its pixels are few
             if (!gun) rc = { (LONG)(c.rect[0] * mw), (LONG)(c.rect[1] * mh), (LONG)std::ceil(c.rect[2] * mw), (LONG)std::ceil(c.rect[3] * mh) };
             float c4[5][4] = {};
@@ -1406,6 +1636,10 @@ static void Passes(IDirect3DDevice9* dev, IDirect3DSurface9* target, const D3DSU
     for (int i = 0; i < 3; ++i) col[i] = f.mapShade ? std::pow(f.shade[i], str / 0.65f) : g_rtsColor[i];
     g.Const(5, col[0], col[1], col[2], (f.mapShade ? 1.f : str) * (gun ? 0.85f : 1.f));
     g.Const(6, fogAt, fogInv, fogMax, show ? 1.f : 0.f);
+    // the gun in the world's light as we set it: what is under 1 rides on the shadow pass, what is over 1 is added after it
+    float less[3] = { 1.f, 1.f, 1.f }, more[3] = {};
+    for (int i = 0; gun && i < 3; ++i) { less[i] = (std::min)(gunGain[i], 1.f); more[i] = std::clamp(gunGain[i] - 1.f, 0.f, 1.f); }
+    g.Const(7, less[0], less[1], less[2], 0.f);
     dev->SetTexture(2, s_mask[1].tex);
     dev->SetTexture(3, bright > 0.f ? s_copy.tex : nullptr);
     g.To(target, s_w, s_h);
@@ -1418,7 +1652,25 @@ static void Passes(IDirect3DDevice9* dev, IDirect3DSurface9* target, const D3DSU
     constexpr DWORD k_rgb = D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE;
     dev->SetRenderState(D3DRS_COLORWRITEENABLE, k_rgb);
     dev->SetPixelShader(s_ps[psComposite]);
-    if (shade) ScreenFx_DrawQuad(dev, s_w, s_h);
+    if (lit) {
+        if (shade) {
+            // the mask still lacks its last blur (the composite shader does that one)
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE); dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
+            g.Const(4, 0.f, py, blur * 0.55f, 0.f); g.Quad(psBlur, s_mask[0]);
+            const float proj[4] = { f.zNear, f.zFar, tanX, tanY };
+            MapLight_Shade(dev, f.map, depth, s_mask[0].tex, target, proj, col, f.mapShade ? 1.f : str);
+            base();
+            dev->SetTexture(4, s_nrm[0].tex); dev->SetTexture(2, s_mask[1].tex);
+            dev->SetRenderState(D3DRS_COLORWRITEENABLE, k_rgb);
+            g.To(target, s_w, s_h);
+        }
+    } else if (shade || less[0] + less[1] + less[2] < 2.99f) ScreenFx_DrawQuad(dev, s_w, s_h);
+    if (!show && more[0] + more[1] + more[2] > 0.01f) {
+        g.Const(7, more[0], more[1], more[2], 1.f);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_DESTCOLOR); dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+        ScreenFx_DrawQuad(dev, s_w, s_h);
+    }
     dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
     dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
 
@@ -1433,6 +1685,24 @@ static void Passes(IDirect3DDevice9* dev, IDirect3DSurface9* target, const D3DSU
         g.Const(5, gun ? 0.f : 1.f, gun ? 0.f : std::clamp(g_rtsEdge, 0.f, 1.f), !gun && solid ? 1.f : 0.f, 0.f);
         dev->SetTexture(5, s_small[gun][1].tex);
         g.Quad(psBounce, s_gi[0]);
+        // Casters shade what stands next to them by where they are, not by what the frame shows of them: the rays above leave
+        // them out, so the floor stays as it was when the player walks out of the picture.
+        if (!gun && f.bodies) {
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE); dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ZERO); dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_SRCCOLOR);
+            for (int i = 0; i < f.bodies; ++i) {
+                const auto& b = f.body[i];
+                g.Const(4, b.at[0], b.at[1], b.at[2], b.r);
+                g.Const(6, b.h, b.amount, k_bodyReach, 0.f);
+                const float gw = (float)s_gi[0].w, gh = (float)s_gi[0].h;
+                const RECT rc = { (LONG)(b.rect[0] * gw), (LONG)(b.rect[1] * gh), (LONG)std::ceil(b.rect[2] * gw), (LONG)std::ceil(b.rect[3] * gh) };
+                g.To(s_gi[0].surf, s_gi[0].w, s_gi[0].h);
+                dev->SetScissorRect(&rc);
+                dev->SetPixelShader(s_ps[psBody]);
+                ScreenFx_DrawQuad(dev, s_gi[0].w, s_gi[0].h);
+            }
+            dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE); dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        }
         dev->SetTexture(0, nullptr);
         const float gx = 1.f / (float)s_gi[0].w, gy = 1.f / (float)s_gi[0].h;
         for (int i = 0; i < (gun ? 2 : 3); ++i) {   // steps 1, 2, 3: wide kernel, few taps. The odd third mixes the lattices of the second.
@@ -1448,7 +1718,8 @@ static void Passes(IDirect3DDevice9* dev, IDirect3DSurface9* target, const D3DSU
         dev->SetTexture(5, s_small[gun][3].tex);
         dev->SetTexture(6, gun ? (own ? s_gunTrue.tex : s_wide[0].tex) : nullptr);
         const float gunLight = std::clamp(g_rtsGunLight, 0.f, 1.5f);
-        g.Const(4, gun ? f.up[0] * side : 0.f, std::clamp(g_rtsHighlight, 0.f, 2.f), std::clamp(g_rtsBounce, 0.f, 2.f), std::clamp(g_rtsCorners, 0.f, 1.f));
+        g.Const(4, gun ? f.up[0] * side : 0.f, std::clamp(g_rtsHighlight, 0.f, 2.f), lit ? 0.f : std::clamp(g_rtsBounce, 0.f, 2.f),   // lit: the bake has the bounce, and not only what the frame shows of it
+                std::clamp(g_rtsCorners, 0.f, 1.f));
         const float* tint = gun ? f.keyColor : f.color;
         g.Const(5, tint[0], tint[1], tint[2], gun ? f.keyAmt : f.sunKeep);
         g.Const(6, gun ? 1.f : 0.f, side, gunLight, gun ? 10.f : 44.f);

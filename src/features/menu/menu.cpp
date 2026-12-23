@@ -8,6 +8,7 @@
 #include "features/postfx/screenfx.h"
 #include "features/postfx/looks.h"
 #include "features/world/mcsky.h"
+#include "features/world/skyfile.h"
 #include "features/world/clipart_shapes.h"
 #include "data/menu_index.h"
 #include "features/web/websurface.h"
@@ -1724,19 +1725,35 @@ static void Box_Sky()
             strncpy(g_skyboxName, k_skyPresets[preset], sizeof(g_skyboxName) - 1);
         ImGui::Spacing();
     }
-    if (MenuCheckbox("Minecraft sky + clouds##mcsky", &g_mcSkyEnable) && g_mcSkyEnable) g_shSkyEnable = false;
-    if (MenuCheckbox("Animated sky##shsky", &g_shSkyEnable) && g_shSkyEnable) g_mcSkyEnable = false;
+    MenuCheckbox("Remove sun##skynosun", &g_skyNoSun);
+    if (MenuCheckbox("Minecraft sky + clouds##mcsky", &g_mcSkyEnable) && g_mcSkyEnable) g_shSkyEnable = g_skyFileEnable = false;
+    if (MenuCheckbox("Animated sky##shsky", &g_shSkyEnable) && g_shSkyEnable) g_mcSkyEnable = g_skyFileEnable = false;
+    if (MenuCheckbox("Sky from your own file##skyfile", &g_skyFileEnable) && g_skyFileEnable) g_mcSkyEnable = g_shSkyEnable = false;
+    if (g_skyFileEnable)
+    {
+        const float btnW = 60.f, gap = ImGui::GetStyle().ItemSpacing.x;
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - btnW - gap);
+        ImGui::InputText("##skyfilepath", g_skyFilePath, sizeof(g_skyFilePath), ImGuiInputTextFlags_ReadOnly);
+        ImGui::SameLine(0, gap);
+        if (ImGui::Button("Browse##skyfilebr", ImVec2(btnW, 0.f))) FilePick_Start(FILEPICK_SKY);
+        if (SkyFile_Status()[0]) ImGui::TextWrapped("%s", SkyFile_Status());
+        static const char* const k_layout[] = { "Auto", "360 panorama", "Flat picture" };   // flat: half way round, mirrored behind
+        MenuPick("Shape##skyfilelay", &g_skyFileLayout, k_layout, 3);
+    }
     if (g_shSkyEnable)
     {
         int n = 0;
         const char* const* names = ShaderSky_Names(&n);
         MenuPick("Which sky##shskystyle", &g_shSkyStyle, names, n);
+    }
+    if (g_shSkyEnable || g_skyFileEnable)
+    {
         MenuSliderF("Brightness##shskybr", &g_shSkyBrightness, 0.f, 4.f, "%.2f");
         MenuSliderF("Speed##shskysp",      &g_shSkySpeed,      0.f, 4.f, "%.2f");
         MenuSliderF("Rotation##shskyyaw",  &g_shSkyYaw,        -180.f, 180.f, "%.0f deg");
         MenuSliderF("Tilt##shskytilt",     &g_shSkyTilt,       -90.f,  90.f,  "%.0f deg");
         static const char* const k_quality[] = { "Auto", "Full", "Half (faster)" };
-        MenuPick("Sky quality##shskyq", &g_shSkyQuality, k_quality, 3);
+        if (g_shSkyEnable) MenuPick("Sky quality##shskyq", &g_shSkyQuality, k_quality, 3);
     }
 }
 
@@ -2085,6 +2102,23 @@ static void Box_SunShadows()
 {
     MenuCheckbox("Enable##rtsenable", &g_rtsEnable);
     if (!g_rtsEnable) return;
+    MenuCheckbox("Replace the map's lighting##rtsmaplight", &g_rtsMapLight);   // maplight.cpp
+    if (g_rtsMapLight) {
+        if (MapLight_Status()[0]) ImGui::TextWrapped("%s", MapLight_Status());
+        if (MenuDropdown("Map light settings##rtsmapdrop")) {
+            static const char* const k_sun[] = { "Low", "Medium", "High" };
+            MenuSliderF("Overall brightness##rtsmb",  &g_rtsMapBright,  0.f, 4.f, "%.2f");
+            MenuSliderF("Sun brightness##rtssb",      &g_rtsSunBright,  0.f, 4.f, "%.2f");
+            MenuSliderF("Sky brightness##rtskb",      &g_rtsSkyBright,  0.f, 4.f, "%.2f");
+            MenuSliderF("Lamp brightness##rtslb",     &g_rtsLampBright, 0.f, 4.f, "%.2f");
+            MenuSliderF("Map bounce light##rtsbb",    &g_rtsMapBounce,  0.f, 4.f, "%.2f");
+            MenuSliderF("Darkest corner##rtsmin",     &g_rtsMapMin,     0.f, 1.f, "%.2f");
+            MenuCheckbox("Pure white sun##rtssunwhite", &g_rtsSunWhite);   // drops the map's own sun colour, so the tint is exact too
+            MenuColorGrid("##rtstints", { { "Sun tint", g_rtsSunTint, 3 }, { "Sky tint", g_rtsSkyTint, 3 }, { "Lamp tint", g_rtsLampTint, 3 } });
+            MenuPick("Sun shadow detail##rtssunsize", &g_rtsMapSunSize, k_sun, 3);
+            ImGui::Spacing();
+        }
+    }
     MenuSliderF("Strength##rtsstr",  &g_rtsStrength, 0.f, 1.f,  "%.2f");
     MenuSliderF("Softness##rtssoft", &g_rtsSoftness, 0.f, 20.f, "%.1f deg");
     MenuCheckbox("Player and prop shadows##rtscast", &g_rtsCasters);
@@ -2096,6 +2130,7 @@ static void Box_SunShadows()
         MenuSliderF("Shadow distance##rtsdist", &g_rtsDistance, 100.f, 8000.f, "%.0f u");
         MenuSliderF("Shadow length##rtslen",    &g_rtsLength,   32.f,  4096.f, "%.0f u");
         MenuSliderF("Indoor shadow strength##rtsind", &g_rtsIndoor, 0.f, 1.f, "%.2f");
+        MenuSliderF("Shade around players##rtsbody", &g_rtsBody, 0.f, 1.f, "%.2f");
         MenuCheckbox("Hide the game's own shadows##rtshide", &g_rtsHideStock);
         ImGui::Spacing();
     }
@@ -2104,7 +2139,7 @@ static void Box_SunShadows()
     MenuCheckbox("Bounce light and highlights##rtslight", &g_rtsLight);
     if (g_rtsLight && MenuDropdown("Light settings##rtslightdrop"))
     {
-        MenuSliderF("Bounce light##rtsbounce",   &g_rtsBounce,    0.f, 2.f, "%.2f");
+        if (!g_rtsMapLight) MenuSliderF("Bounce light##rtsbounce",   &g_rtsBounce,    0.f, 2.f, "%.2f");
         MenuSliderF("Corner shade##rtscorner",   &g_rtsCorners,   0.f, 1.f, "%.2f");
         MenuSliderF("Highlights##rtshigh",       &g_rtsHighlight, 0.f, 2.f, "%.2f");
         if (g_rtsGun) MenuSliderF("Viewmodel light##rtsgunl", &g_rtsGunLight, 0.f, 1.5f, "%.2f");
@@ -2112,6 +2147,8 @@ static void Box_SunShadows()
         ImGui::Spacing();
     }
     MenuCheckbox("Affect viewmodel##rtsgun", &g_rtsGun);
+    if (g_rtsMapLight) MenuCheckbox("Exact light on props and players##rtsthingexact", &g_rtsThingExact);   // only at work while the sun or the light sliders are off the map's own: they are drawn twice then
+    if (g_rtsGun && g_rtsMapLight) MenuCheckbox("Viewmodel in the new light##rtsgunrelight", &g_rtsGunRelight);   // the gun lit by the replaced map light and the sun as set, not the game's own
     if (MenuDropdown("Sun and quality##rtssundrop"))
     {
         static const char* const k_rays[] = { "Low", "Medium", "High" };
@@ -2124,6 +2161,17 @@ static void Box_SunShadows()
         MenuCheckbox("Shadow color from the map##rtsmapshade", &g_rtsMapShade);   // as deep and as blue as the map's baked shadows
         if (!g_rtsMapShade) MenuColorGrid("##rtscol", { { "Shadow color", g_rtsColor, 3 } });
         MenuCheckbox("Show only the shadows##rtsdbg", &g_rtsDebug);
+        ImGui::Spacing();
+    }
+    if (MenuDropdown("Fine tuning##rtsfinedrop"))
+    {
+        MenuSliderF("Shadow resolution##rtsscale",      &g_rtsScale,            0.25f, 1.f,   "%.2f");
+        MenuSliderF("Shadow smoothing##rtsblur",        &g_rtsBlur,             0.f,   3.f,   "%.2f");
+        MenuSliderF("Bounce distance##rtsblen",         &g_rtsBounceLength,     8.f,   256.f, "%.0f u");
+        MenuSliderF("Reach past the screen edge##rtsedge", &g_rtsEdge,          0.f,   1.f,   "%.2f");
+        MenuSliderF("Contact thickness##rtscthick",     &g_rtsContactThickness, 0.5f,  64.f,  "%.1f u");
+        MenuSliderF("Contact only in bright spots##rtsbright", &g_rtsBright,    0.f,   1.f,   "%.2f");
+        if (g_rtsGun) MenuSliderF("Viewmodel shadow length##rtsgunlen", &g_rtsGunLength, 0.f, 64.f, "%.0f u");
         ImGui::Spacing();
     }
 }

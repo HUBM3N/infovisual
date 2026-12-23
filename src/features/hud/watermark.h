@@ -16,7 +16,7 @@ void LogoIrisAnimTick();
 // Called from menu.cpp. FilePick_Start opens the file dialog on its own thread; target is an
 // overlay image's id or one of the FILEPICK_ ids. FilePick_Service runs
 // every frame from h_Present and applies the picked path.
-enum : int { FILEPICK_LOGO = 100, FILEPICK_MEDIA_THUMB = 101 };
+enum : int { FILEPICK_LOGO = 100, FILEPICK_MEDIA_THUMB = 101, FILEPICK_SKY = 102 };
 void FilePick_Start(int target);
 void FilePick_Service();
 void FilePick_Cancel();   // eject: closes an open dialog, its thread runs our code

@@ -4,6 +4,7 @@
 #include "features/shaders/fx_mcsky.h"       // k_fxMcSkyBytes, compiled from fx_mcsky.hlsl by fxc
 #include "features/postfx/screenfx.h"       // shared quad vs/decl, queue + flush helpers
 #include "mcsky.h"
+#include "skyfile.h"
 #include "features/shaders/fx_skies.h"       // k_skies, k_sky_copy (fx_skies_build.py)
 #include <vector>
 
@@ -19,7 +20,8 @@ static volatile float s_offX = 0.f, s_offZ = 0.f;
 static volatile float s_skyTime = 0.f;   // shader sky clock: speed integrated, so the slider never jumps the sky
 static constexpr int  k_nSkies = (int)(sizeof(k_skies) / sizeof(k_skies[0]));
 static_assert(k_nSkies == 22, "shSkyStyle max in config.cpp");
-static bool SkyWanted() { return g_mcSkyEnable || g_shSkyEnable; }
+static bool FileWanted() { return g_skyFileEnable && g_skyFilePath[0]; }
+static bool SkyWanted() { return g_mcSkyEnable || g_shSkyEnable || FileWanted(); }
 
 const char* const* ShaderSky_Names(int* n)
 {
@@ -35,6 +37,7 @@ void McSky_UpdateView(const void* setup)
     const double now = AnimTime(), dt = now - last;   // 0 for a second view of the same frame
     last = now;
     if (g_shSkyEnable && dt > 0.0 && dt < 1.0) s_skyTime = s_skyTime + (float)dt * g_shSkySpeed;
+    if (FileWanted() && dt > 0.0 && dt < 1.0) SkyFile_Tick((float)dt * g_shSkySpeed);
     if (!g_mcSkyEnable || !setup) return;
     float o[3];
     __try { memcpy(o, (const char*)setup + 64, sizeof(o)); }   // CViewSetup::origin, same offset as screenfx.cpp
@@ -55,6 +58,7 @@ static bool  s_constsReady = false;
 
 static IDirect3DPixelShader9* s_skyPs   = nullptr;   // the picked shader sky
 static IDirect3DPixelShader9* s_copyPs  = nullptr;
+static IDirect3DPixelShader9* s_filePs  = nullptr;   // the user's own picture
 static int                    s_skyPsOf = -1;        // which one s_skyPs is, tried and refused included
 static IDirect3DTexture9*     s_low     = nullptr;   // half size sky, stretched into place by s_copyPs
 static IDirect3DSurface9*     s_lowSurf = nullptr;
@@ -73,7 +77,9 @@ void McSky_Destroy()
     if (s_ps)    { s_ps->Release();    s_ps    = nullptr; }
     if (s_skyPs)  { s_skyPs->Release();  s_skyPs  = nullptr; }
     if (s_copyPs) { s_copyPs->Release(); s_copyPs = nullptr; }
+    if (s_filePs) { s_filePs->Release(); s_filePs = nullptr; }
     s_skyPsOf = -1;
+    SkyFile_ReleaseTextures();
     Low_Destroy();
 }
 
@@ -179,8 +185,10 @@ static void SkyQuad(IDirect3DDevice9* dev, UINT w, UINT h, float z)
 static void McDraw(IDirect3DDevice9* dev)
 {
     if (!dev || g_eject || !SkyWanted() || !ScreenFx_QuadReady(dev)) return;
-    const bool shd = g_shSkyEnable && ShEnsure(dev);   // refused shader: the minecraft one may still draw
-    if (!shd && (!g_mcSkyEnable || !McEnsure(dev))) return;
+    SkyPicture pic{};
+    const bool fil = FileWanted() && (s_filePs || SUCCEEDED(dev->CreatePixelShader(k_sky_file, &s_filePs))) && SkyFile_Picture(dev, pic);
+    const bool shd = !fil && g_shSkyEnable && ShEnsure(dev);   // refused shader: the minecraft one may still draw
+    if (!fil && !shd && (!g_mcSkyEnable || !McEnsure(dev))) return;
 
     // This view's own camera, exactly as the engine just drew its sky with it: vs c8..c11 =
     // cViewProj (common_vs_fxc.h:83), ps c30.w = gamma light scale (common_ps_fxc.h:49).
@@ -215,6 +223,7 @@ static void McDraw(IDirect3DDevice9* dev)
     };
     // s0 cells wrap (the grid tiles), s1 sun clamp
     const DWORD k_sampLow[6] = { D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, D3DTEXF_LINEAR, D3DTEXF_LINEAR, D3DTEXF_NONE, 0 };
+    const DWORD k_sampFile[6] = { D3DTADDRESS_WRAP, D3DTADDRESS_CLAMP, D3DTEXF_LINEAR, D3DTEXF_LINEAR, D3DTEXF_NONE, 0 };   // a panorama meets itself behind the eye
     const DWORD k_sampVal[2][6] = {
         { D3DTADDRESS_WRAP,  D3DTADDRESS_WRAP,  D3DTEXF_POINT, D3DTEXF_POINT, D3DTEXF_NONE, 0 },
         { D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, D3DTEXF_POINT, D3DTEXF_POINT, D3DTEXF_NONE, 0 },
@@ -248,9 +257,9 @@ static void McDraw(IDirect3DDevice9* dev)
     // ---- draw
     for (int i = 0; i < kRs; ++i) dev->SetRenderState(k_rs[i], k_rsVal[i]);
     for (int u = 0; u < 2; ++u)
-        for (int i = 0; i < 6; ++i) dev->SetSamplerState(u, k_samp[i], shd ? k_sampLow[i] : k_sampVal[u][i]);
+        for (int i = 0; i < 6; ++i) dev->SetSamplerState(u, k_samp[i], fil ? k_sampFile[i] : shd ? k_sampLow[i] : k_sampVal[u][i]);
 
-    if (shd) n_mc_world::TurnRays(g_shSkyYaw, g_shSkyTilt, rays);
+    if (shd || fil) n_mc_world::TurnRays(g_shSkyYaw, g_shSkyTilt, rays);
     float c[8][4] = {
         { s_offX, s_offZ, n_mc_world::GammaScale(light[3]), 0.f },
         { s_sky[0], s_sky[1], s_sky[2], 0.f },
@@ -261,11 +270,12 @@ static void McDraw(IDirect3DDevice9* dev)
         { rays[2][0], rays[2][1], rays[2][2], 0.f },
         { rays[3][0], rays[3][1], rays[3][2], 0.f },
     };
-    if (shd) { c[0][0] = s_skyTime; c[0][1] = g_shSkyBrightness; }
+    if (shd || fil) { c[0][0] = s_skyTime; c[0][1] = g_shSkyBrightness; }
+    if (fil) { memcpy(c[1], pic.c1, sizeof(pic.c1)); memcpy(c[2], pic.c2, sizeof(pic.c2)); }
     dev->SetPixelShaderConstantF(0, c[0], 8);
-    dev->SetTexture(0, shd ? nullptr : s_cells);
-    dev->SetTexture(1, shd ? nullptr : s_sun);
-    dev->SetPixelShader(shd ? s_skyPs : s_ps);
+    dev->SetTexture(0, fil ? pic.tex[0] : shd ? nullptr : s_cells);
+    dev->SetTexture(1, fil ? pic.tex[1] : shd ? nullptr : s_sun);
+    dev->SetPixelShader(fil ? s_filePs : shd ? s_skyPs : s_ps);
     ScreenFx_BindQuad(dev);
 
     const bool half = shd && (g_shSkyQuality == 2 || (g_shSkyQuality == 0 && k_skies[s_skyPsOf].heavy));
@@ -307,7 +317,7 @@ static void McDraw(IDirect3DDevice9* dev)
     static bool logged = false;
     if (!logged) {
         logged = true;
-        DebugLog("%s: sky drew %ux%u at the skybox draw (gamma %.2f, %s z)", shd ? "shader sky" : "mcsky", (unsigned)vp.Width,
+        DebugLog("%s: sky drew %ux%u at the skybox draw (gamma %.2f, %s z)", fil ? "sky file" : shd ? "shader sky" : "mcsky", (unsigned)vp.Width,
                  (unsigned)vp.Height, n_mc_world::GammaScale(light[3]), reversed ? "reversed" : "normal");
     }
 }
@@ -330,7 +340,7 @@ static McFunctor s_mcFunctor = { s_mcFnVt };
 
 void McSky_OnSkyBoxDrawn()
 {
-    if (!SkyWanted() || g_eject || (s_failed && !g_shSkyEnable)) return;
+    if (!SkyWanted() || g_eject || (s_failed && !g_shSkyEnable && !FileWanted())) return;
     const DWORD present = ScreenFx_PresentTid();
     if (!present) return;
 

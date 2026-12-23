@@ -68,7 +68,10 @@ static const CfgEntry k_cfgTable[] = {
     { "dofAspect", CfgKind::Float, &g_dofAspect, -1.f, 1.f },
     { "dofDebugNear", CfgKind::Bool, &g_dofDebugNear },
     { "dofParticleGuard", CfgKind::Float, &g_dofParticleGuard, 0.f, 1.f },
+    { "skyNoSun", CfgKind::Bool, &g_skyNoSun },
     { "mcSkyEnable", CfgKind::Bool, &g_mcSkyEnable },
+    { "skyFileEnable", CfgKind::Bool, &g_skyFileEnable },
+    { "skyFileLayout", CfgKind::Int, &g_skyFileLayout, 0.0f, 2.0f },
     { "shSkyEnable", CfgKind::Bool, &g_shSkyEnable },
     { "shSkyStyle", CfgKind::Int, &g_shSkyStyle, 0.0f, 21.0f },
     { "shSkyBrightness", CfgKind::Float, &g_shSkyBrightness, 0.0f, 4.0f },
@@ -303,6 +306,35 @@ static const CfgEntry k_cfgTable[] = {
     { "rtsCorners2", CfgKind::Float, &g_rtsCorners, 0.f, 1.f },
     { "rtsVmLight", CfgKind::Float, &g_rtsGunLight, 0.f, 1.5f },
     { "rtsVmTrueNormals", CfgKind::Bool, &g_rtsGunTrue },
+    { "rtsVmRelight", CfgKind::Bool, &g_rtsGunRelight },
+    { "rtsThingExact", CfgKind::Bool, &g_rtsThingExact },
+    { "rtsBody", CfgKind::Float, &g_rtsBody, 0.f, 1.f },
+    { "rtsMapLight", CfgKind::Bool, &g_rtsMapLight },
+    { "rtsMapBright", CfgKind::Float, &g_rtsMapBright, 0.f, 4.f },
+    { "rtsSunBright", CfgKind::Float, &g_rtsSunBright, 0.f, 4.f },
+    { "rtsSkyBright", CfgKind::Float, &g_rtsSkyBright, 0.f, 4.f },
+    { "rtsLampBright", CfgKind::Float, &g_rtsLampBright, 0.f, 4.f },
+    { "rtsMapBounce", CfgKind::Float, &g_rtsMapBounce, 0.f, 4.f },
+    { "rtsMapMin", CfgKind::Float, &g_rtsMapMin, 0.f, 1.f },
+    { "rtsSunWhite", CfgKind::Bool, &g_rtsSunWhite },
+    { "rtsSunTint0", CfgKind::Float, &g_rtsSunTint[0], 0.f, 1.f },
+    { "rtsSunTint1", CfgKind::Float, &g_rtsSunTint[1], 0.f, 1.f },
+    { "rtsSunTint2", CfgKind::Float, &g_rtsSunTint[2], 0.f, 1.f },
+    { "rtsSkyTint0", CfgKind::Float, &g_rtsSkyTint[0], 0.f, 1.f },
+    { "rtsSkyTint1", CfgKind::Float, &g_rtsSkyTint[1], 0.f, 1.f },
+    { "rtsSkyTint2", CfgKind::Float, &g_rtsSkyTint[2], 0.f, 1.f },
+    { "rtsLampTint0", CfgKind::Float, &g_rtsLampTint[0], 0.f, 1.f },
+    { "rtsLampTint1", CfgKind::Float, &g_rtsLampTint[1], 0.f, 1.f },
+    { "rtsLampTint2", CfgKind::Float, &g_rtsLampTint[2], 0.f, 1.f },
+    { "rtsMapSunSize", CfgKind::Int, &g_rtsMapSunSize, 0.f, 2.f },
+    // the fine tuning: _a = saved from 2026-12-22 on, older configs hold odd values under the plain names
+    { "rtsContactThickness_a", CfgKind::Float, &g_rtsContactThickness, 0.5f, 64.f },
+    { "rtsBright_a", CfgKind::Float, &g_rtsBright, 0.f, 1.f },
+    { "rtsGunLength_a", CfgKind::Float, &g_rtsGunLength, 0.f, 64.f },
+    { "rtsScale_a", CfgKind::Float, &g_rtsScale, 0.25f, 1.f },
+    { "rtsBlur_a", CfgKind::Float, &g_rtsBlur, 0.f, 3.f },
+    { "rtsBounceLength_a", CfgKind::Float, &g_rtsBounceLength, 8.f, 256.f },
+    { "rtsEdge_a", CfgKind::Float, &g_rtsEdge, 0.f, 1.f },
     { "reflEnable", CfgKind::Bool, &g_reflEnable },
     { "reflIntensity", CfgKind::Float, &g_reflIntensity, 0.f, 1.f },
     { "reflDistance", CfgKind::Float, &g_reflDistance, 0.05f, 1.f },
@@ -1074,6 +1106,7 @@ void SaveConfig(const std::string& path) {
     { int ff = 0; for (int i = 0; i < 6; i++) if (g_wmFontFlags[i]) ff |= (1 << i);
       file << "wmFontFlags="        << ff                                << "\n"; }
     file << "wmLogoImgPath="       << g_wmLogoImgPath                   << "\n";
+    file << "skyFilePath="         << g_skyFilePath                     << "\n";
     file << "wmBgCornerFlags="      << g_wmBgCornerFlags                 << "\n";
     file << "wmOutlineLayerCount="  << g_wmOutlineLayerCount             << "\n";
     { char k[64];
@@ -1680,6 +1713,7 @@ static void LoadConfigImpl(const std::string& path) {
         else if (key == "wmFontFile")             { g_wmFontFile = val; ResolveFontIndex(); }
         else if (key == "wmFontFlags")            { int ff = std::stoi(val); for (int i = 0; i < 6; i++) g_wmFontFlags[i] = (ff >> i) & 1; }
         else if (key == "wmLogoImgPath")        { strncpy(g_wmLogoImgPath, val.c_str(), MAX_PATH-1); g_wmLogoImgPath[MAX_PATH-1]='\0'; if (g_wmLogoImgPath[0]) g_wmLogoImgNeedsLoad = true; }
+        else if (key == "skyFilePath")          strncpy_s(g_skyFilePath, val.c_str(), _TRUNCATE);
         else if (key == "wmBgCornerFlags")        g_wmBgCornerFlags       = std::stoi(val) & 15;
         else if (key == "wmOutlineLayerCount") g_wmOutlineLayerCount = std::clamp(std::stoi(val),1,k_maxOutlineLayers);
         else if (key.size()>4 && key.substr(0,4)=="wmOL") {

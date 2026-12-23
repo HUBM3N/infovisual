@@ -9,6 +9,7 @@
 #include "features/hud/crosshair.h"
 #include "features/menu/menu.h"
 #include "features/world/visuals.h"
+#include "features/world/skyfile.h"
 #include "features/misc/misc.h"
 #include "render.h"
 #include "features/hud/killfeed.h"
@@ -421,6 +422,7 @@ chain:
 
         LogoIrisAnimTick();
         FilePick_Service();
+        SkyFile_Service();
 
         SetPhase("present_watermark");
         if (g_enableOverlay) RenderWatermarkAndOverlay();

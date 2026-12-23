@@ -53,7 +53,7 @@ struct FxQuadVert { float x, y, z, w, u, v; };
 
 bool ScreenFx_QuadReady(IDirect3DDevice9* dev);
 void ScreenFx_BindQuad(IDirect3DDevice9* dev);
-void ScreenFx_DrawQuad(IDirect3DDevice9* dev, int targetW, int targetH);
+void ScreenFx_DrawQuad(IDirect3DDevice9* dev, int targetW, int targetH, float z = 0.f);   // z: its depth, for a caller that tests against the frame's
 
 // ssao.cpp
 void Ssao_Draw(IDirect3DDevice9* dev, IDirect3DSurface9* target,
@@ -100,8 +100,17 @@ bool Fx_ReadGameFile(const char* path, std::vector<unsigned char>& out, unsigned
 const char* Fx_LevelName();                                                   // "maps/x.bsp"
 
 // sunshadow.cpp: soft shadows off the map's sun. Main half runs before the depth passes are queued.
-void SunShadow_Frame(const float origin[3], const float angles[3], float fov, float fovVm, float aspect, float zNear, float zFar, int w, int h);
+void SunShadow_Frame(const float origin[3], const float angles[3], float fov, float fovVm, float aspect, float zNear, float zFar, int w, int h, bool opaque = false);   // opaque: called between solid and see-through things, the world is white
+void SunShadow_LightWorld(IDirect3DDevice9* dev, IDirect3DTexture9* (*depthNow)(IDirect3DDevice9*));   // render thread, the same moment. depthNow: the depth as it is right then
 void SunShadow_SealGun();           // main thread, ViewDrawFade
+// main thread, while the engine draws the main view's solid things: the model draws between the two go to the targets
+// that hold what the game lit them with (maplight.cpp). False = not now, do not draw.
+bool SunShadow_ThingLightBegin();
+void SunShadow_ThingLightEnd();
+// main thread, inside DrawViewModels: the viewmodel keeps the game's own light, with what we changed swapped in it
+// (visuals.cpp catches the engine handing it to the studio renderer). Wanted = there is something to change this frame.
+bool SunShadow_GunAdjustWanted();
+int  SunShadow_GunAdjust(float cube[6][3], unsigned char lights[4][88], int n, int maxLights, bool known);   // in place; returns the number of lights after
 bool SunShadow_GunNormalsBegin();   // main thread, inside DrawViewModels: the next model draw goes to the gun's normal target. False = do not draw
 void SunShadow_GunNormalsEnd();
 void SunShadow_NormalCube(float cube[6][3]);   // the ambient cube that draw is lit with: a world normal comes out as a colour
@@ -110,6 +119,9 @@ void SunShadow_Draw(IDirect3DDevice9* dev, IDirect3DSurface9* target, const D3DS
 void SunShadow_DrawGun(IDirect3DDevice9* dev, IDirect3DSurface9* target, const D3DSURFACE_DESC& desc,
                        IDirect3DTexture9* depth, const FxViewSetup& view);
 void SunShadow_Destroy();
+void Grass_Show(bool ours);         // grasslight.cpp, main thread: false = the game's own grass colours back (eject)
+void MapLight_FrameStart();         // maplight.cpp, main thread, FSN render start: may this frame's world be drawn white
+const char* MapLight_Status();      // menu line
 bool SunShadow_HidesStock();        // hold r_shadows 0 now?
 extern bool g_sunShadowPass;        // main thread: a caster is being drawn into its tile
 bool ScreenFx_DepthLive();          // depth proven real, so queued functors run too

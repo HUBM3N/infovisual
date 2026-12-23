@@ -1,4 +1,4 @@
-// Sun shadows + light: 12 ps_3_0 passes. SOURCE OF RECORD for fx_sunshadow.h.
+// Sun shadows + light: 13 ps_3_0 passes. SOURCE OF RECORD for fx_sunshadow.h.
 // Rebuild after ANY edit (project root):  bash src/features/shaders/fx_sunshadow_build.sh
 //
 //   PASS 0  contact: several rays per pixel through the depth buffer to the sun
@@ -9,6 +9,7 @@
 //           steps bunched near the surface, so one fan gives the corner shade (72 u) and the wide colour spill of a ray traced frame
 //   PASS 7  bounce blur, one axis    PASS 8  add light: highlight, bounce, corner shade; gun: light of the place around it
 //   PASS 9  gun normals to 1/4 size  PASS 10 blur them wide, one axis: one round surface instead of flat sides
+//   PASS 12 (after 6) what each caster takes of the light around it, by where it stands: the same in and out of view
 //   PASS 11 the gun's own normals: the viewmodel was drawn a second time, lit by an ambient cube that makes the lit
 //           colour the world normal (sunshadow_math.h "gun normals"). Decoded here to view space; a pixel that is no
 //           normal under the measured scale gets the wide one of PASS 10. PASS 8 reads the result where it read PASS 10's.
@@ -26,6 +27,7 @@
 //   PASS 2/3 c4 = blur axis (uv), blur step, bright only; c5 = shadow colour, strength; c6 = fog start, 1/range, density, debug
 //   PASS 5/7/10 c4 = blur axis (uv); PASS 7 reads c5.x of PASS 6 too        PASS 9  c4 = one texel of the normals (uv)
 //   PASS 11 c5 = 1 / scale of the second draw, its bytes are gamma encoded, mirror side; c6..c8 = the eye's right, up, forward in the world
+//   PASS 12 c4 = foot of a caster (view), radius; c6 = height, amount, reach. PASS 3 c7 = gain, 1 at most (gun: the world's light as we set it against the game's own, else 1), w 1: second go, rgb = gain over 1
 //   PASS 6  c4 = length, thickness, steps, rays; c5 = thickness grows with the step (world 1, gun 0), reach past the frame's rim (uv, 0 = none),
 //           world shape field bound (rays that leave the frame go on through the map)
 //   PASS 8  c4 = up x (gun), highlight, bounce, corner shade; c5 = light colour, gun: how much of its key light (c2) reaches it,
@@ -279,7 +281,11 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0
     float4 nz = normal_z(uv);
     float raw = raw_at(uv);
     float z = linear_z(raw);
-    if (raw >= 0.9999 || z >= c3.y || nz.w >= SKY_Z * 0.9) return 1.0;
+    bool none = raw >= 0.9999 || z >= c3.y || nz.w >= SKY_Z * 0.9;
+#if PASS == 3
+    if (c7.w > 0.5) return float4(none ? 0.0 : c7.rgb, 1.0);   // the gun's second go, blend frame + frame * this: light the first one cannot multiply in
+#endif
+    if (none) return 1.0;
     float4 m = blurred(uv, nz);
 #if PASS == 2
     return m;
@@ -289,7 +295,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0
     float lit = min(m.r, 1.0 - (1.0 - m.g) * sunny);
     lit = lerp(lit, 1.0, saturate((z - c6.x) * c6.y) * c6.z);   // our fog override covers it
     if (c6.w > 0.5) return float4(lit.xxx, 1.0);
-    return float4(lerp(float3(1, 1, 1), c5.rgb, (1.0 - lit) * c5.a), 1.0);
+    return float4(lerp(float3(1, 1, 1), c5.rgb, (1.0 - lit) * c5.a) * c7.rgb, 1.0);
 #endif
 }
 
@@ -394,13 +400,13 @@ float4 main(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
             // World shade has its own shorter range (SHADE_U): the map's lightmaps hold the shade of rooms and walls already, ours
             // on top of that over the rays' whole length took a quarter of the light out of a corridor. Colour keeps the long reach.
             float tight = saturate(1.0 - hit * c4.x / SHADE_U);
-            float cast = (1.0 - tex2Dlod(s_mask, float4(s, 0, 0)).a) * (1.0 - body);   // a caster over something that is none
+            float cast = (1.0 - tex2Dlod(s_mask, float4(s, 0, 0)).a) * (1.0 - body);   // a caster over something that is none: PASS 12 shades that, whether the caster is in view or not
             // and a brightly lit thing in the way gives back near half of what it blocks (0.8 of it until 2026-12-21: no lit
             // box shaded the floor it stood on, and next to a traced frame every thing but the darkest one floated): sunlit ground does not shade the wall
             // standing on it (that shade ate the ground's own glow on the wall), a dark box shades the ground all the same.
-            // Less so under a caster: a player's legs shade the floor deeper. On the caster itself the old 0.8 stays: more
+            // On the caster itself the old 0.8 stays: more
             // drew a dark smear where the head meets the body (half size shade on a low poly model).
-            closed += over * sure * lerp(near_ * near_, tight * tight * (1.0 - lerp(0.45, 0.8, body) * (1.0 - 0.6 * cast) * saturate((luma(lit) - 0.35) * 2.5)), c5.x);
+            closed += over * sure * lerp(near_ * near_, tight * tight * (1.0 - lerp(0.45, 0.8, body) * saturate((luma(lit) - 0.35) * 2.5)) * (1.0 - cast), c5.x);
         }
     }
     // by the rays that know something, not by all of them: or shade and spill thin out toward the frame's rim. Half
@@ -408,6 +414,23 @@ float4 main(float2 uv : TEXCOORD0, float2 vpos : VPOS) : COLOR0
     // (colour by the rays that saw the frame, shade by those plus the ones the map answered)
     known = max(known, 0.5 * c4.w);
     return float4(sum / known, 1.0 - closed / max(shown, 0.5 * c4.w));
+}
+
+#elif PASS == 12
+// One caster as an upright capsule: the light from all around it keeps off what stands next to it (Quilez 2006, sphere
+// occlusion, from the nearest point of the capsule's middle line). Blended dest * this: colour 1, alpha = open.
+float4 main(float2 uv : TEXCOORD0) : COLOR0
+{
+    float4 nz = normal_z(uv);
+    if (nz.w >= SKY_Z * 0.9 || nz.w >= c3.y) return 1.0;
+    float3 p = view_pos(uv, linear_z(raw_at(uv)));
+    float3 up = c12.yzw, o = p - c4.xyz;
+    float along = clamp(dot(o, up), min(c4.w, c6.x * 0.5), max(c6.x - c4.w, c6.x * 0.5));
+    float3 to = up * along - o;
+    float d = max(length(to), 1e-3);
+    float body = 1.0 - tex2Dlod(s_mask, float4(uv, 0, 0)).a;          // not on itself or on the next caster
+    float r = c4.w / max(d, c4.w), shade = saturate(dot(nz.xyz, to) / d + 0.15) * r * r * saturate(1.0 - (d - c4.w) / c6.z);
+    return float4(1, 1, 1, 1.0 - 0.55 * shade * c6.y * (1.0 - body));
 }
 
 #elif PASS == 7

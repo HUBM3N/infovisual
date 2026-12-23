@@ -18,6 +18,7 @@ void Modulate_Tick();           // world + sky modulation, game thread
 void Modulate_Restore();
 void Sky_Tick();                // custom skybox, game thread
 void Sky_Restore();
+void Sun_Tick();                // Remove sun; also puts it back on option off / eject. Game thread
 void UpdateVisualsCvars();
 void VisualsCvars_Release();   // hand every held cvar back (eject)
 void UpdateNetStats();
